@@ -81,6 +81,16 @@ if (!module.parent) {
         console.error('Autotune requires nonempty glucose history.');
         process.exit(1);
     }
+    var glucoseTimes = glucose_data.filter(Boolean).map(function (row) {
+        return typeof row.date === 'number' ? row.date : Date.parse(row.dateString || row.display_time);
+    }).filter(Number.isFinite);
+    var hasInsulinHistory = require('../lib/autotune-prep/insulin-history');
+    if (!glucoseTimes.length ||
+        !hasInsulinHistory(pumphistory_data, Math.min.apply(null, glucoseTimes), Math.max.apply(null, glucoseTimes) + 1)) {
+        console.error('Autotune requires usable insulin history within the glucose period.');
+        process.exit(1);
+    }
+
     var pumpprofile_data = { };
     if (typeof pumpprofile_input !== 'undefined') {
         try {

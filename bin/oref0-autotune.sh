@@ -178,9 +178,12 @@ staged_inputs=$(mktemp -d "${TMPDIR:-/tmp}/oref0-autotune.XXXXXXXX") || die "Can
 trap 'rm -rf -- "$staged_inputs"' EXIT
 
 validate_inputs() {
-    node - "$@" <<'NODE'
+    node - "$0" "$@" <<'NODE'
 const fs = require('fs');
+const path = require('path');
 const args = process.argv.slice(2);
+const script = fs.realpathSync(args.shift());
+const hasInsulinHistory = require(path.resolve(path.dirname(script), '../lib/autotune-prep/insulin-history'));
 const file = args[0];
 const kind = args[1];
 const start = Number(args[2]);
@@ -204,7 +207,6 @@ if (!Array.isArray(rows) || rows.length === 0 || rows.length >= maxRows) {
     reject('missing, empty, or potentially truncated response');
 }
 
-let dayHasTreatment = false;
 for (const row of rows) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) reject('invalid row');
     const time = kind === 'glucose' ? row.date : Date.parse(row.created_at);
@@ -216,10 +218,9 @@ for (const row of rows) {
         if (amounts.some(value => value != null && value !== '' && !Number.isFinite(Number(value)))) {
             reject('invalid carb or insulin value');
         }
-        if (time >= dayStart && time < dayEnd) dayHasTreatment = true;
     }
 }
-if (kind === 'treatment' && !dayHasTreatment) reject('zero treatments in the tuning day');
+if (kind === 'treatment' && !hasInsulinHistory(rows, dayStart, dayEnd)) reject('no usable insulin history in the tuning day');
 NODE
 }
 
