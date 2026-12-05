@@ -64,12 +64,22 @@ def read_observation(row, scope):
     if (row["device"] != DEVICE or payload["schema"] != "openaps.nutrition-energy-day.v1"
             or payload["isPartialDay"] is not True):
         return None
+    published = publication_time(row["created_at"])
+    balance = payload.get("estimatedBalanceKcal")
+    if payload.get("beforeFirstMeal") is True:
+        rolling = payload["rolling24Balance"]
+        observed = rolling["observedAt"]
+        if (rolling["intakeSource"] not in ("healthKit", "nightscoutEstimated")
+                or not finite(observed) or not 0 <= published - observed / 1000 < MAX_AGE):
+            return None
+        published = observed / 1000
+        balance = rolling["balanceKcal"]
     return {
         "destination": scope,
-        "published": publication_time(row["created_at"]),
+        "published": published,
         "day": payload["day"],
         "zone": payload["timeZone"],
-        "balance": payload["estimatedBalanceKcal"],
+        "balance": balance,
     }
 
 

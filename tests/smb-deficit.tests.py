@@ -105,4 +105,16 @@ with tempfile.TemporaryDirectory() as name:
     run_helper("refresh", bad)
     assert run_helper("status") == "unavailable"
     assert not cache.exists()
+    rolling = observation(-10)
+    rolling_data = rolling["openaps_nutrition_energy"]
+    del rolling_data["estimatedBalanceKcal"]
+    rolling_data.update(beforeFirstMeal=True, rolling24Balance={
+        "observedAt": (now.replace(tzinfo=datetime.timezone.utc).timestamp() - 30) * 1000,
+        "balanceKcal": -650,
+        "intakeSource": "healthKit",
+    })
+    run_helper("refresh", [rolling])
+    assert run_helper("status") == "blocked"
+    run_helper("refresh", [observation(-10, age=5)])
+    assert run_helper("status") == "below-or-at-threshold"
     print("PASS: threshold, preference, x12, stale/future/partial or mismatched source, temp-only and pre-send gate")
