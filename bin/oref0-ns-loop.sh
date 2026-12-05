@@ -28,6 +28,7 @@ main() {
     #pushover_snooze
     ns_temptargets || die "ns_temptargets failed"
     ns_meal_carbs || echo "ns_meal_carbs failed"
+    refresh_smb_deficit || true
     battery_status
     upload
     touch /tmp/ns-loop-completed
@@ -38,6 +39,16 @@ usage "$@" <<EOT
 Usage: $self
 Sync data with Nightscout. Typically runs from crontab.
 EOT
+
+function refresh_smb_deficit {
+    [[ "${NIGHTSCOUT_HOST:-}" == https://* ]] || return 0
+    if jq -e '.smbDeficitGateEnabled == false' preferences.json >/dev/null; then return 0; fi
+    local helper="$(dirname "$(readlink -f "$0")")/oref0-smb-deficit.py"
+    local query='find[device]=openaps-nutrition-energy&count=5'
+    NIGHTSCOUT_STRICT_READ=1 NIGHTSCOUT_DEBUG=0 timeout 8 \
+        ns-get devicestatus.json "$NIGHTSCOUT_HOST" "$query" 2>/dev/null \
+        | NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$helper" refresh
+}
 
 function pushover_snooze {
     URL=$NIGHTSCOUT_HOST/api/v1/devicestatus.json?count=100

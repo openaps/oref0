@@ -2,6 +2,12 @@
 
 source $(dirname $0)/oref0-bash-common-functions.sh || (echo "ERROR: Failed to run oref0-bash-common-functions.sh. Is oref0 correctly installed?"; exit 1)
 
+smb_deficit_helper="$(dirname "$(readlink -f "$0")")/oref0-smb-deficit.py"
+
+function smb_deficit_blocks {
+    [ "$(NIGHTSCOUT_HOST="${NIGHTSCOUT_HOST:-}" python3 "$smb_deficit_helper" status)" = blocked ]
+}
+
 # OREF0_DEBUG makes this script much more verbose
 # and allows it to print additional debug information.
 # OREF0_DEBUG=1 generally means to print everything that usually
@@ -334,11 +340,17 @@ function determine_basal {
 
     update_glucose_noise
 
-    if ( grep -q 12 settings/model.json ); then
-      oref0-determine-basal monitor/iob.json monitor/temp_basal.json monitor/glucose.json settings/profile.json --auto-sens settings/autosens.json --meal monitor/meal.json --reservoir monitor/reservoir.json > enact/smb-suggested.json
-    else
-      oref0-determine-basal monitor/iob.json monitor/temp_basal.json monitor/glucose.json settings/profile.json --auto-sens settings/autosens.json --meal monitor/meal.json --microbolus --reservoir monitor/reservoir.json > enact/smb-suggested.json
+    local microbolus=()
+    if ! grep -q 12 settings/model.json; then
+        if smb_deficit_blocks; then
+            echo "Nutrition deficit gate active; calculating temp basal only."
+        else
+            microbolus=(--microbolus)
+        fi
     fi
+    oref0-determine-basal monitor/iob.json monitor/temp_basal.json monitor/glucose.json settings/profile.json \
+        --auto-sens settings/autosens.json --meal monitor/meal.json "${microbolus[@]}" \
+        --reservoir monitor/reservoir.json > enact/smb-suggested.json
     cp -up enact/smb-suggested.json enact/suggested.json
 }
 
@@ -450,12 +462,21 @@ function smb_bolus {
     #mdt bolus does not work on the 723 yet. Only tested on 722 pump
     file_is_recent enact/smb-suggested.json \
     && if (grep -q '"units":' enact/smb-suggested.json 2>&3); then
+        if smb_deficit_blocks; then
+            echo "Nutrition deficit gate withheld the pending SMB."
+            return 0
+        fi
         # press ESC four times on the pump to exit Bolus Wizard before SMBing, to help prevent A52 errors
         echo -n "Sending ESC ESC, ESC ESC ESC ESC to exit any open menus before SMBing "
         try_return mdt -f internal button esc esc 2>&3 \
         && sleep 0.5s \
         && try_return mdt -f internal button esc esc esc esc 2>&3 \
-        && echo -n "and bolusing " && jq .units enact/smb-suggested.json | nonl && echo " units" \
+        || return 1
+        if smb_deficit_blocks; then
+            echo "Nutrition deficit gate withheld the pending SMB."
+            return 0
+        fi
+        echo -n "and bolusing " && jq .units enact/smb-suggested.json | nonl && echo " units" \
         && ( try_return mdt bolus enact/smb-suggested.json 2>&3 && jq '.  + {"received": true}' enact/smb-suggested.json > enact/bolused.json ) \
         && rm -rf enact/smb-suggested.json
     else
