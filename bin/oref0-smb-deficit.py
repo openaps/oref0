@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use the latest published, same-day Nightscout nutrition balance for SMB."""
+"""Use the latest recent Nightscout nutrition balance to gate SMB."""
 
 import calendar
 import datetime
@@ -15,7 +15,7 @@ import time
 
 CACHE = "monitor/smb-deficit.json"
 DEVICE = "openaps-nutrition-energy"
-MAX_AGE = 90 * 60
+MAX_AGE = 3 * 60 * 60
 MAX_RESPONSE = 512 * 1024
 
 
@@ -55,8 +55,7 @@ def current(sample, scope, now):
         return False
     os.environ["TZ"] = zone
     time.tzset()
-    return (time.strftime("%Y-%m-%d", time.localtime(now))
-            == time.strftime("%Y-%m-%d", time.localtime(stamp)) == sample["day"])
+    return time.strftime("%Y-%m-%d", time.localtime(stamp)) == sample["day"]
 
 
 def read_observation(row, scope):

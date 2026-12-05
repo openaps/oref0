@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -100,7 +101,7 @@ with tempfile.TemporaryDirectory() as name:
     assert "--microbolus" not in Path("args").read_text()
     prefs.write_text("{}")
     cache.unlink()
-    bad = [observation(-600, 5400), observation(-600, -300), observation(-600, partial=False)]
+    bad = [observation(-600, 10800), observation(-600, -300), observation(-600, partial=False)]
     bad.append(observation(-600, stamp=now - datetime.timedelta(days=1)))
     run_helper("refresh", bad)
     assert run_helper("status") == "unavailable"
@@ -117,4 +118,10 @@ with tempfile.TemporaryDirectory() as name:
     assert run_helper("status") == "blocked"
     run_helper("refresh", [observation(-10, age=5)])
     assert run_helper("status") == "below-or-at-threshold"
-    print("PASS: threshold, preference, x12, stale/future/partial or mismatched source, temp-only and pre-send gate")
+    functions = runpy.run_path(str(helper))
+    published = functions["publication_time"]("2026-12-04T23:00:00Z")
+    night = {"published": published, "zone": "Etc/UTC", "day": "2026-12-04",
+             "balance": -700, "destination": "fixture"}
+    assert functions["current"](night, "fixture", published + 7200)
+    assert not functions["current"](night, "fixture", published + 10800)
+    print("PASS: threshold, preferences, overnight carryover and expiry, temp-only and pre-send gate")
