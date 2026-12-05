@@ -53,7 +53,9 @@ function refresh_smb_deficit {
     local scope
     scope="$(NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$fleet" scope)"
     if [[ "$scope" =~ ^[a-f0-9]{64}$ ]]; then
-        local settings_query="find[device]=openaps-smb-deficit-settings-$scope&count=20"
+        # Bound the indexed search to the beginning of fleet settings publication.
+        local settings_query='find[created_at][$gte]=2026-12-05T00:00:00Z'
+        settings_query="$settings_query&find[device]=openaps-smb-deficit-settings-$scope&count=20"
         NIGHTSCOUT_STRICT_READ=1 NIGHTSCOUT_DEBUG=0 NIGHTSCOUT_FORMAT=cat timeout 8 \
             ns-get devicestatus.json "$NIGHTSCOUT_HOST" "$settings_query" 2>/dev/null \
             | NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$fleet"
