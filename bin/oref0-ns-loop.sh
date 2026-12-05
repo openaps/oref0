@@ -26,9 +26,9 @@ main() {
     fi
 
     #pushover_snooze
+    refresh_smb_deficit || true
     ns_temptargets || die "ns_temptargets failed"
     ns_meal_carbs || echo "ns_meal_carbs failed"
-    refresh_smb_deficit || true
     battery_status
     upload
     touch /tmp/ns-loop-completed
