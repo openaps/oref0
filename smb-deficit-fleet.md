@@ -20,6 +20,10 @@ under its loop directory. The keys are:
 - `editor_keys`: an array of the authorized editors' base64-encoded P-256
   SubjectPublicKeyInfo DER public keys. Use the same authorized roster across
   rigs in this scope.
+- `await_first_policy`: set to `true` when commissioning a rig that did not
+  previously run this gate. It keeps suppression inactive until the first
+  authorized fleet save takes effect. Omit it on a rig already using the local
+  gate.
 
 Install both helpers beside the pump-loop script before activating the shell
 hooks. Update the actual Nightscout loop entry point on installations that use

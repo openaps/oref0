@@ -67,7 +67,7 @@ def context(preferences):
             raise ValueError("Invalid editor key")
         keys[sha256(b"ecdsa-p256-sha256\0" + der)] = der
     bound = "\n".join([SCHEMA, trust["destination"], patient, pump]).encode("utf-8")
-    return sha256(bound), keys
+    return sha256(bound), keys, trust.get("await_first_policy") is True
 
 
 def message(record):
@@ -116,15 +116,18 @@ def accepted(scope):
 
 def effective(preferences):
     try:
-        scope, _ = context(preferences)
-        record = accepted(scope)
+        scope, _, await_first_policy = context(preferences)
+        try:
+            record = accepted(scope)
+        except FileNotFoundError:
+            return (False, 500.0) if await_first_policy else None
         return record["enabled"], record["threshold_millikcal"] / 1000.0
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return None
 
 
 def refresh(preferences, stream, now):
-    scope, keys = context(preferences)
+    scope, keys, _ = context(preferences)
     raw = stream.read(65537)
     if len(raw) > 65536:
         return False
@@ -178,7 +181,7 @@ if __name__ == "__main__":
         with open("preferences.json") as source:
             preferences = json.load(source)
         if sys.argv[1:] == ["scope"]:
-            scope, _ = context(preferences)
+            scope, _, _ = context(preferences)
             print(scope)
         elif os.path.isfile(TRUST):
             fd = os.open(CACHE + ".lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)

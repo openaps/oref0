@@ -45,7 +45,8 @@ with tempfile.TemporaryDirectory() as directory:
         "destination": hashlib.sha256(destination.encode()).hexdigest(),
         "patient_id": patient,
         "pump_identity": pump,
-        "editor_keys": [base64.b64encode(public_key).decode()]
+        "editor_keys": [base64.b64encode(public_key).decode()],
+        "await_first_policy": True
     }))
     trust.chmod(0o600)
 
@@ -95,7 +96,7 @@ with tempfile.TemporaryDirectory() as directory:
     scope = receiver("scope")
     assert len(scope) == 64
     issued_ms = int(time.time() * 1000) - 1000
-    assert gate_status() == "unavailable"
+    assert gate_status() == "disabled"
     original = revision(False, 500000, 10)
     assert refresh_through_ns_loop([original])
     assert gate_status() == "disabled"
