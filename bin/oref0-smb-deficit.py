@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from oref0_smb_deficit_fleet import effective
+
 
 CACHE = "monitor/smb-deficit.json"
 DEVICE = "openaps-nutrition-energy"
@@ -118,13 +120,21 @@ def refresh(scope, now):
                 os.unlink(staged.name)
 
 
-def status(now):
+def policy():
     prefs = read_json("preferences.json")
-    if prefs.get("smbDeficitGateEnabled") is False:
-        return "disabled"
+    managed = effective(prefs)
+    if managed is not None:
+        return managed
     threshold = prefs.get("smbDeficitThresholdKcal", 500)
     if not finite(threshold) or threshold < 0:
         threshold = 500
+    return prefs.get("smbDeficitGateEnabled") is not False, threshold
+
+
+def status(now):
+    enabled, threshold = policy()
+    if not enabled:
+        return "disabled"
     sample = read_json(CACHE)
     if not current(sample, destination(), now):
         return "unavailable"
@@ -138,6 +148,8 @@ if __name__ == "__main__":
             refresh(destination(), time.time())
         elif command == "status":
             print(status(time.time()))
+        elif command == "enabled":
+            print("yes" if policy()[0] else "no")
     except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
         if command == "status":
             print("unavailable")

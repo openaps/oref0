@@ -42,8 +42,23 @@ EOT
 
 function refresh_smb_deficit {
     [[ "${NIGHTSCOUT_HOST:-}" == https://* ]] || return 0
-    if jq -e '.smbDeficitGateEnabled == false' preferences.json >/dev/null; then return 0; fi
-    local helper="$(dirname "$(readlink -f "$0")")/oref0-smb-deficit.py"
+    local bin="$(dirname "$(readlink -f "$0")")"
+    if [[ ! -r "$bin/oref0-smb-deficit.py" ]]; then
+        local pump_loop
+        pump_loop="$(command -v oref0-pump-loop)" || return 0
+        bin="$(dirname "$(readlink -f "$pump_loop")")"
+    fi
+    local helper="$bin/oref0-smb-deficit.py"
+    local fleet="$bin/oref0_smb_deficit_fleet.py"
+    local scope
+    scope="$(NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$fleet" scope)"
+    if [[ "$scope" =~ ^[a-f0-9]{64}$ ]]; then
+        local settings_query="find[device]=openaps-smb-deficit-settings-$scope&count=20"
+        NIGHTSCOUT_STRICT_READ=1 NIGHTSCOUT_DEBUG=0 NIGHTSCOUT_FORMAT=cat timeout 8 \
+            ns-get devicestatus.json "$NIGHTSCOUT_HOST" "$settings_query" 2>/dev/null \
+            | NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$fleet"
+    fi
+    if [[ "$(NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$helper" enabled)" == no ]]; then return 0; fi
     local query='find[device]=openaps-nutrition-energy&count=5'
     NIGHTSCOUT_STRICT_READ=1 NIGHTSCOUT_DEBUG=0 timeout 8 \
         ns-get devicestatus.json "$NIGHTSCOUT_HOST" "$query" 2>/dev/null \

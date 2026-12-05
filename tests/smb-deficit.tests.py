@@ -10,6 +10,7 @@ import tempfile
 
 
 staged = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(staged))
 helper = staged / "oref0-smb-deficit.py"
 text = (staged / "oref0-pump-loop.sh").read_text()
 functions = "\n".join(re.search(r"^function " + name + r" \{.*?^\}", text,
