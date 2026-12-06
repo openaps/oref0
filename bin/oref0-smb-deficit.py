@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use the latest recent Nightscout nutrition balance to gate SMB."""
+"""Gate SMB using the latest nutrition balance and the current calculation COB."""
 
 import calendar
 import datetime
@@ -131,14 +131,30 @@ def policy():
     return prefs.get("smbDeficitGateEnabled") is not False, threshold
 
 
-def status(now):
+def calculation_cob(source):
+    path, field = {
+        "meal": ("monitor/meal.json", "mealCOB"),
+        "suggestion": ("enact/smb-suggested.json", "COB"),
+    }[source]
+    try:
+        value = read_json(path).get(field)
+        return value if finite(value) and value >= 0 else None
+    except (OSError, AttributeError, ValueError, OverflowError):
+        return None
+
+
+def status(now, cob_source=None):
     enabled, threshold = policy()
     if not enabled:
         return "disabled"
     sample = read_json(CACHE)
     if not current(sample, destination(), now):
         return "unavailable"
-    return "blocked" if -sample["balance"] > threshold else "below-or-at-threshold"
+    cob = calculation_cob(cob_source) if cob_source is not None else None
+    if cob is None and cob_source == "suggestion":
+        return "blocked"
+    deficit = 4 * (cob if cob is not None else 0) - sample["balance"]
+    return "blocked" if not finite(deficit) or deficit > threshold else "below-or-at-threshold"
 
 
 if __name__ == "__main__":
@@ -147,7 +163,7 @@ if __name__ == "__main__":
         if command == "refresh":
             refresh(destination(), time.time())
         elif command == "status":
-            print(status(time.time()))
+            print(status(time.time(), sys.argv[2] if len(sys.argv) > 2 else None))
         elif command == "enabled":
             print("yes" if policy()[0] else "no")
     except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError):

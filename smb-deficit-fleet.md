@@ -66,3 +66,15 @@ time, editor and revision. Read the latest verified settings before saving a new
 pair so editing one setting preserves the other. Confirm the exact record by
 readback after publishing. That confirms publication only. The applied file
 confirms receipt on a rig.
+
+## Applying the threshold
+
+The rig compares `4 × COB (g) − signed nutrition balance (kcal)` to the
+threshold. A deficit strictly above the threshold suppresses SMBs. The
+calculation reads `mealCOB` before determine-basal and checks the pending
+suggestion's `COB` before dispatch. When a fresh nutrition sample exists, an
+SMB suggestion without valid COB is withheld. A disabled gate or unavailable
+nutrition sample preserves the existing behavior.
+
+See [Glucose history order](patches/openaps-locald/README.md) for the
+separately deployed daemon patch that keeps the meal input newest first.

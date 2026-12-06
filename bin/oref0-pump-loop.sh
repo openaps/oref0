@@ -5,7 +5,7 @@ source $(dirname $0)/oref0-bash-common-functions.sh || (echo "ERROR: Failed to r
 smb_deficit_helper="$(dirname "$(readlink -f "$0")")/oref0-smb-deficit.py"
 
 function smb_deficit_blocks {
-    [ "$(NIGHTSCOUT_HOST="${NIGHTSCOUT_HOST:-}" python3 "$smb_deficit_helper" status)" = blocked ]
+    [ "$(NIGHTSCOUT_HOST="${NIGHTSCOUT_HOST:-}" python3 "$smb_deficit_helper" status "$1")" = blocked ]
 }
 
 # OREF0_DEBUG makes this script much more verbose
@@ -342,7 +342,7 @@ function determine_basal {
 
     local microbolus=()
     if ! grep -q 12 settings/model.json; then
-        if smb_deficit_blocks; then
+        if smb_deficit_blocks meal; then
             echo "Nutrition deficit gate active; calculating temp basal only."
         else
             microbolus=(--microbolus)
@@ -462,7 +462,7 @@ function smb_bolus {
     #mdt bolus does not work on the 723 yet. Only tested on 722 pump
     file_is_recent enact/smb-suggested.json \
     && if (grep -q '"units":' enact/smb-suggested.json 2>&3); then
-        if smb_deficit_blocks; then
+        if smb_deficit_blocks suggestion; then
             echo "Nutrition deficit gate withheld the pending SMB."
             return 0
         fi
@@ -472,7 +472,7 @@ function smb_bolus {
         && sleep 0.5s \
         && try_return mdt -f internal button esc esc esc esc 2>&3 \
         || return 1
-        if smb_deficit_blocks; then
+        if smb_deficit_blocks suggestion; then
             echo "Nutrition deficit gate withheld the pending SMB."
             return 0
         fi

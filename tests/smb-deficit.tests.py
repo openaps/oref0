@@ -38,8 +38,11 @@ with tempfile.TemporaryDirectory() as name:
     model = Path("settings/model.json")
     model.write_text('"522"')
 
-    def run_helper(command, rows=None, settings=None):
-        return subprocess.run([sys.executable, str(helper), command],
+    def run_helper(command, rows=None, settings=None, cob_source=None):
+        args = [sys.executable, str(helper), command]
+        if cob_source is not None:
+            args.append(cob_source)
+        return subprocess.run(args,
             env=settings or env, input=json.dumps(rows).encode() if rows else b"",
             stdout=subprocess.PIPE, check=True).stdout.decode().strip()
 
@@ -77,7 +80,7 @@ with tempfile.TemporaryDirectory() as name:
     assert "temp basal only" in run_pump("determine_basal")
     assert "--microbolus" not in Path("args").read_text()
     assert json.loads(Path("enact/smb-suggested.json").read_text())["duration"] == 30
-    Path("enact/smb-suggested.json").write_text('{"units":0.1}')
+    Path("enact/smb-suggested.json").write_text('{"units":0.1,"COB":0}')
     assert "withheld" in run_pump("smb_bolus")
     assert not Path("radio").exists()
     run_helper("refresh", [observation(-10, 15)])
@@ -92,10 +95,29 @@ with tempfile.TemporaryDirectory() as name:
     assert run_helper("status") == "below-or-at-threshold"
     run_pump("determine_basal")
     assert "--microbolus" in Path("args").read_text()
-    Path("enact/smb-suggested.json").write_text('{"units":0.1}')
+    Path("enact/smb-suggested.json").write_text('{"units":0.1,"COB":0}')
     assert "withheld" in run_pump("smb_bolus", late=True)
     assert Path("radio").read_text().splitlines() == ["-f", "-f"]
     assert not Path("enact/bolused.json").exists()
+    prefs.write_text("{}")
+    set_balance(-280)
+    meal = Path("monitor/meal.json")
+    suggestion = Path("enact/smb-suggested.json")
+    for cob, expected in ((50, "below-or-at-threshold"),
+                          (55, "below-or-at-threshold"), (55.01, "blocked")):
+        meal.write_text(json.dumps({"mealCOB": cob}))
+        suggestion.write_text(json.dumps({"units": 0.1, "COB": cob}))
+        assert run_helper("status", cob_source="meal") == expected
+        assert run_helper("status", cob_source="suggestion") == expected
+    meal.write_text('{"mealCOB":50}')
+    suggestion.write_text('{"units":0.1,"COB":60}')
+    assert run_helper("status", cob_source="meal") == "below-or-at-threshold"
+    assert "withheld" in run_pump("smb_bolus")
+    for invalid in ({}, {"COB": True}, {"COB": -1}):
+        suggestion.write_text(json.dumps({"units": 0.1, **invalid}))
+        assert "withheld" in run_pump("smb_bolus")
+    assert Path("radio").read_text().splitlines() == ["-f", "-f"]
+    meal.unlink()
     model.write_text('"512"')
     prefs.write_text('{"smbDeficitGateEnabled":false}')
     run_pump("determine_basal")
