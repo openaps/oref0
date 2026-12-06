@@ -268,7 +268,7 @@ function check_duty_cycle {
 
 function smb_reservoir_before {
     # Refresh reservoir.json and pumphistory.json
-    retry_fail refresh_pumphistory_and_meal
+    retry_fail refresh_pumphistory_and_reservoir
     try_fail cp monitor/reservoir.json monitor/lastreservoir.json
     wait_for_silence $upto10s
     retry_fail check_clock
@@ -336,7 +336,7 @@ function smb_suggest {
 }
 
 function determine_basal {
-    #cat monitor/meal.json
+    refresh_meal_from_pump_clock || return 1
 
     update_glucose_noise
 
@@ -451,7 +451,7 @@ function smb_verify_status {
     && if grep -q '"suspended": true' monitor/status.json; then
         echo -n "Pump suspended; "
         unsuspend_if_no_temp
-        refresh_pumphistory_and_meal
+        refresh_pumphistory_and_reservoir
         false
     fi
 }
@@ -502,7 +502,7 @@ function refresh_after_bolus_or_enact {
         fi
         # refresh profile if >5m old to give SMB a chance to deliver
         refresh_profile 3
-        refresh_pumphistory_and_meal || return 1
+        refresh_pumphistory_and_reservoir || return 1
         # TODO: check that last pumphistory record is newer than last bolus and refresh again if not
         calculate_iob && determine_basal 2>&3 \
         && cp -up enact/smb-suggested.json enact/suggested.json \
@@ -622,7 +622,7 @@ function maybe_mmtune {
 }
 
 # Refresh pumphistory etc.
-function refresh_pumphistory_and_meal {
+function refresh_pumphistory_and_reservoir {
     retry_return check_status 2>&3 >&4 || return 1
     ( grep -q 12 settings/model.json || \
          test $(jq .suspended monitor/status.json) == true || \
@@ -630,19 +630,36 @@ function refresh_pumphistory_and_meal {
          || { echo; cat monitor/status.json | colorize_json; return 1; }
     try_return invoke_pumphistory_etc || return 1
     try_return invoke_reservoir_etc || return 1
-    echo -n "meal.json "
-    
-    dir_name=~/test_data/oref0-meal$(date +"%Y-%m-%d-%H%M")
-    #echo dir_name = $dir_name
-    # mkdir -p $dir_name
-    #cp monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json $dir_name
-    if ! retry_return run_remote_command 'oref0-meal monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json' > monitor/meal.json.new ; then
-        echo; echo "Couldn't calculate COB"
+    check_clock 2>&3 >&4
+}
+
+function meal_pump_clock_is_current {
+    local captured_at pump_time pump_epoch now
+    captured_at=$(stat -c %Y monitor/clock-zoned.json) || return 1
+    pump_time=$(jq -er 'select(type == "string")' monitor/clock-zoned.json) || return 1
+    [[ "$pump_time" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$ ]] || return 1
+    pump_epoch=$(date -d "$pump_time" +%s) || return 1
+    now=$(date +%s) || return 1
+    (( now >= captured_at && now - captured_at < 60 &&
+       pump_epoch - now > -90 && pump_epoch - now < 90 ))
+}
+
+function refresh_meal_from_pump_clock {
+    if ! meal_pump_clock_is_current; then
+        echo "Meal calculation needs a current pump clock."
+        return 1
+    fi
+    if ! retry_return run_remote_command 'oref0-meal monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json' > monitor/meal.json.new; then
+        echo "Couldn't calculate COB"
+        return 1
+    fi
+    if ! meal_pump_clock_is_current; then
+        echo "Pump clock expired during meal calculation."
         return 1
     fi
     try_return check_cp_meal || return 1
-    echo -n "refreshed: "
-    cat monitor/meal.json | jq -cC .
+    echo -n "meal.json refreshed: "
+    jq -cC . monitor/meal.json
 }
 
 function check_cp_meal {
@@ -655,7 +672,7 @@ function check_cp_meal {
         return 1
     fi
     if jq -e .carbs monitor/meal.json.new >&3; then
-        cp monitor/meal.json.new monitor/meal.json
+        mv monitor/meal.json.new monitor/meal.json
     else
         echo meal.json.new invalid
         return 1
@@ -673,7 +690,6 @@ function calculate_iob {
 }
 
 function invoke_pumphistory_etc {
-    check_clock 2>&3 >&4 || return 1
     read_pumphistory 2>&3  || return 1
     check_tempbasal 2>&3 >&4 || return 1
 }

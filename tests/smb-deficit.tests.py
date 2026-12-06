@@ -55,6 +55,7 @@ with tempfile.TemporaryDirectory() as name:
         harness = '''exec 3>/dev/null 4>/dev/null
         smb_deficit_helper="$HELPER"
         update_glucose_noise() { :; }
+        refresh_meal_from_pump_clock() { :; }
         try_return() { "$@"; }
         file_is_recent() { :; }
         nonl() { cat; }
