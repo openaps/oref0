@@ -15,10 +15,10 @@ def _candidate_package_paths():
     if env_root:
         candidates.append(os.path.join(env_root, "openaps_locald"))
     candidates.extend([
-        "/root/src/oref0/openaps-locald",
-        "/root/src/oref0/openaps-locald/openaps_locald",
         "/usr/local/src/oref0/openaps-locald",
         "/usr/local/src/oref0/openaps-locald/openaps_locald",
+        "/root/src/oref0/openaps-locald",
+        "/root/src/oref0/openaps-locald/openaps_locald",
     ])
     local_root = os.path.dirname(HERE)
     candidates.extend([
