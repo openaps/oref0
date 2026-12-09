@@ -3,8 +3,10 @@ from __future__ import print_function
 import hashlib
 import base64
 import json
+import os
 import sys
 import threading
+import traceback
 import socket
 import time
 import math
@@ -100,21 +102,22 @@ _TLS_ERROR_REASONS = frozenset((
     "TLS input rejected", "output limit", "application write limit",
     "partial application write", "TLS write rejected", "TLS output unavailable",
 ))
-_TLS_CHALLENGE_REASONS = frozenset((
-    "registry peer not admitted", "registry invalidated",
-    "settings epoch changed", "key epoch changed",
-    "registry peer key changed", "policy generation changed",
-    "admission unavailable", "admission owner invalidated",
-    "admission context changed", "reviewed policy unavailable",
-    "reviewed policy changed", "recovery connection cannot become normal",
-))
 
 
 def _tls_error_reason(error):
     """Return a bounded, static reason token for a TLS stream failure."""
+    if isinstance(error, ChallengeError):
+        # Only fixed registry messages are publishable. Never echo arbitrary
+        # challenge text, credentials, peer keys, or lower-layer diagnostics.
+        reasons = {
+            "registry peer not admitted": "registry_peer_not_admitted",
+            "registry invalidated": "registry_invalidated",
+            "registry peer key changed": "registry_peer_key_changed",
+            "registry peer context changed": "registry_peer_context_changed",
+            "recovery witness unavailable": "recovery_witness_unavailable",
+        }
+        return reasons.get(str(error), "unclassified")
     if isinstance(error, TLSError) and str(error) in _TLS_ERROR_REASONS:
-        return str(error).replace(" ", "_").lower()
-    if isinstance(error, ChallengeError) and str(error) in _TLS_CHALLENGE_REASONS:
         return str(error).replace(" ", "_").lower()
     return "unclassified"
 
@@ -509,13 +512,23 @@ def make_handler(config, authorization_runtime=None, tls_stream_factory=None, en
                 self.end_headers()
                 self.wfile.flush()
                 adapter_owned = True
-                serve_recovery_socket(self.connection, stream)
+                outcome = serve_recovery_socket(self.connection, stream)
+                terminal = outcome if outcome in ("eof", "cancelled") else (
+                    "completed" if outcome is not None else "none")
+                engine = getattr(stream, "engine", None)
+                _api_log("authorization recovery terminal outcome=%s ready=%s responded=%s close_required=%s" % (
+                    terminal, bool(getattr(engine, "ready", False)),
+                    bool(getattr(engine, "responded", False)),
+                    bool(getattr(stream, "close_required", False))))
             except Exception as exc:
-                category = ("challenge" if isinstance(exc, ChallengeError) else
-                            "tls" if isinstance(exc, TLSError) else "other")
-                _api_log("recovery TLS upgrade failed category=%s stage=%s reason=%s" %
-                         (category, "after_upgrade" if upgraded else "before_upgrade",
-                          _tls_error_reason(exc)))
+                frames = traceback.extract_tb(sys.exc_info()[2])
+                last = frames[-1] if frames else None
+                site = "%s:%d" % (os.path.basename(last.filename), last.lineno) if last else "unknown"
+                engine = getattr(stream, "engine", None)
+                _api_log("authorization recovery failed category=%s site=%s ready=%s responded=%s close_required=%s" % (
+                    type(exc).__name__, site, bool(getattr(engine, "ready", False)),
+                    bool(getattr(engine, "responded", False)),
+                    bool(getattr(stream, "close_required", False))))
                 if not upgraded:
                     self._send_json(503, {"error": "authorization_unavailable"})
             finally:

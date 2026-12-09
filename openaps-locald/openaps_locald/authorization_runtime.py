@@ -326,8 +326,8 @@ class AuthorizationRuntime(object):
                     self.install_admission_registry(None)
                     was_recovery_only = True
                 except Exception as restore_error:
-                    from .reviewed_policy_anchor import PolicyAnchorMissing
-                    if not isinstance(restore_error, PolicyAnchorMissing):
+                    from .reviewed_policy_anchor import PolicyAnchorMissing, PolicyAnchorRejected
+                    if not isinstance(restore_error, (PolicyAnchorMissing, PolicyAnchorRejected)):
                         raise
             # Only the remote proof steps are retryable. Local anchor/owner
             # installation failures may be ambiguous and must remain sticky.
@@ -361,23 +361,6 @@ class AuthorizationRuntime(object):
                     self._admission_activation_error_category = category
                     self._admission_retryable = retryable_proof_step
             print("openaps authorization admission unavailable category=" + category,
-                  file=sys.stderr, flush=True)
-            # Source locations only: never exception values or frame locals.
-            location = exc.__traceback__
-            sites = []
-            while location is not None and len(sites) < 8:
-                name = os.path.basename(location.tb_frame.f_code.co_filename)
-                if name in ("authorization_runtime.py", "admission_runtime.py",
-                            "key_epoch.py", "reviewed_policy_anchor.py",
-                            "reviewed_ingress_policy.py", "device_identity.py",
-                            "authorization_tls.py", "nightscout_write_proof.py",
-                            "nightscout_authorization.py", "proof_http_transport.py",
-                            "admission_storage.py", "admission_registry.py"):
-                    sites.append(name + ":" + str(location.tb_lineno))
-                else:
-                    sites.append("external:" + str(location.tb_lineno))
-                location = location.tb_next
-            print("openaps authorization admission failure_site=" + ">".join(sites),
                   file=sys.stderr, flush=True)
             return False
 

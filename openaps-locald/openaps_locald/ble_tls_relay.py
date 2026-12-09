@@ -7,10 +7,8 @@ from __future__ import print_function
 
 import base64
 import ipaddress
-import json
 import socket
 import time
-from .recovery_http_prelude import SCHEMA as RECOVERY_PRELUDE_SCHEMA
 try:
     from urllib.parse import urlsplit
 except ImportError:
@@ -79,27 +77,19 @@ class BLETLSRelay(object):
         self.host, self.port, self.authority, self.family = parse_loopback_origin(origin)
         if not isinstance(timeout, (int, float)) or timeout <= 0:
             raise BLETLSRelayError("invalid relay timeout")
+        if (recovery_prelude is not None and
+                (not isinstance(recovery_prelude, bytes) or not recovery_prelude or
+                 len(recovery_prelude) > MAX_RECOVERY_PRELUDE_BYTES)):
+            raise BLETLSRelayError("invalid recovery prelude")
         self.timeout = float(timeout)
         self.connector = connector or _connect_numeric
         self.monotonic = monotonic or time.monotonic
+        self.recovery_prelude = recovery_prelude
+        self._upgrade_protocol = (
+            "openaps-recovery/1" if recovery_prelude is not None else "openaps-tls/1")
         self.connection = None
         self._incoming = b""
         self.closed = False
-        self.recovery_prelude = None
-        if recovery_prelude is not None:
-            if (not isinstance(recovery_prelude, bytes) or
-                    not 0 < len(recovery_prelude) <= MAX_RECOVERY_PRELUDE_BYTES):
-                raise BLETLSRelayError("invalid recovery prelude")
-            try:
-                fields = json.loads(recovery_prelude.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                raise BLETLSRelayError("invalid recovery prelude")
-            if (not isinstance(fields, dict) or
-                    fields.get("schema") != RECOVERY_PRELUDE_SCHEMA or
-                    fields.get("method") != "GET" or
-                    fields.get("path") != "/v3/recovery"):
-                raise BLETLSRelayError("invalid recovery prelude")
-            self.recovery_prelude = recovery_prelude
 
     def open(self):
         if self.closed or self.connection is not None:
@@ -117,11 +107,12 @@ class BLETLSRelay(object):
                     "Connection: Upgrade\r\nUpgrade: openaps-tls/1\r\n\r\n"
                 ) % self.authority
             else:
+                encoded = base64.b64encode(self.recovery_prelude).decode("ascii")
                 request = (
                     "GET /v3/recovery HTTP/1.1\r\nHost: %s\r\n"
                     "Connection: Upgrade\r\nUpgrade: openaps-recovery/1\r\n"
                     "Content-Length: 0\r\nOpenAPS-Recovery: %s\r\n\r\n"
-                ) % (self.authority, base64.b64encode(self.recovery_prelude).decode("ascii"))
+                ) % (self.authority, encoded)
             connection.sendall(request.encode("ascii"))
             self._read_upgrade()
             return self
@@ -166,10 +157,9 @@ class BLETLSRelay(object):
             if not key or key in fields:
                 raise BLETLSRelayError("invalid relay upgrade")
             fields[key] = item
-        expected_upgrade = "openaps-recovery/1" if self.recovery_prelude is not None else "openaps-tls/1"
         if (set(fields) != set(("connection", "upgrade")) or
                 fields.get("connection") != "upgrade" or
-                fields.get("upgrade") != expected_upgrade or
+                fields.get("upgrade") != self._upgrade_protocol or
                 "content-length" in fields or "transfer-encoding" in fields):
             raise BLETLSRelayError("invalid relay upgrade")
         self.connection.settimeout(self.timeout)
