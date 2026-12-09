@@ -2,6 +2,12 @@
 
 source $(dirname $0)/oref0-bash-common-functions.sh || (echo "ERROR: Failed to run oref0-bash-common-functions.sh. Is oref0 correctly installed?"; exit 1)
 
+smb_deficit_helper="$(dirname "$(readlink -f "$0")")/oref0-smb-deficit.py"
+
+function smb_deficit_blocks {
+    [ "$(NIGHTSCOUT_HOST="${NIGHTSCOUT_HOST:-}" python3 "$smb_deficit_helper" status "$1")" = blocked ]
+}
+
 # OREF0_DEBUG makes this script much more verbose
 # and allows it to print additional debug information.
 # OREF0_DEBUG=1 generally means to print everything that usually
@@ -72,7 +78,7 @@ main() {
             PUSHOVER_TOKEN="$(get_pref_string .pushover_token "")"
             PUSHOVER_USER="$(get_pref_string .pushover_user "")"
             if [[ ! -z "$PUSHOVER_TOKEN" && ! -z "$PUSHOVER_USER" ]]; then
-                oref0-pushover $PUSHOVER_TOKEN $PUSHOVER_USER # 2>&1 >> /var/log/openaps/pushover.log &
+                run_optional_pushover "$PUSHOVER_TOKEN" "$PUSHOVER_USER"
             fi
 
             # before each of these (optional) refresh checks, make sure we don't have fresh glucose data
@@ -262,7 +268,7 @@ function check_duty_cycle {
 
 function smb_reservoir_before {
     # Refresh reservoir.json and pumphistory.json
-    retry_fail refresh_pumphistory_and_meal
+    retry_fail refresh_pumphistory_and_reservoir
     try_fail cp monitor/reservoir.json monitor/lastreservoir.json
     wait_for_silence $upto10s
     retry_fail check_clock
@@ -330,15 +336,21 @@ function smb_suggest {
 }
 
 function determine_basal {
-    #cat monitor/meal.json
+    refresh_meal_from_pump_clock || return 1
 
     update_glucose_noise
 
-    if ( grep -q 12 settings/model.json ); then
-      oref0-determine-basal monitor/iob.json monitor/temp_basal.json monitor/glucose.json settings/profile.json --auto-sens settings/autosens.json --meal monitor/meal.json --reservoir monitor/reservoir.json > enact/smb-suggested.json
-    else
-      oref0-determine-basal monitor/iob.json monitor/temp_basal.json monitor/glucose.json settings/profile.json --auto-sens settings/autosens.json --meal monitor/meal.json --microbolus --reservoir monitor/reservoir.json > enact/smb-suggested.json
+    local microbolus=()
+    if ! grep -q 12 settings/model.json; then
+        if smb_deficit_blocks meal; then
+            echo "Nutrition deficit gate active; calculating temp basal only."
+        else
+            microbolus=(--microbolus)
+        fi
     fi
+    oref0-determine-basal monitor/iob.json monitor/temp_basal.json monitor/glucose.json settings/profile.json \
+        --auto-sens settings/autosens.json --meal monitor/meal.json "${microbolus[@]}" \
+        --reservoir monitor/reservoir.json > enact/smb-suggested.json
     cp -up enact/smb-suggested.json enact/suggested.json
 }
 
@@ -439,7 +451,7 @@ function smb_verify_status {
     && if grep -q '"suspended": true' monitor/status.json; then
         echo -n "Pump suspended; "
         unsuspend_if_no_temp
-        refresh_pumphistory_and_meal
+        refresh_pumphistory_and_reservoir
         false
     fi
 }
@@ -450,12 +462,21 @@ function smb_bolus {
     #mdt bolus does not work on the 723 yet. Only tested on 722 pump
     file_is_recent enact/smb-suggested.json \
     && if (grep -q '"units":' enact/smb-suggested.json 2>&3); then
+        if smb_deficit_blocks suggestion; then
+            echo "Nutrition deficit gate withheld the pending SMB."
+            return 0
+        fi
         # press ESC four times on the pump to exit Bolus Wizard before SMBing, to help prevent A52 errors
         echo -n "Sending ESC ESC, ESC ESC ESC ESC to exit any open menus before SMBing "
         try_return mdt -f internal button esc esc 2>&3 \
         && sleep 0.5s \
         && try_return mdt -f internal button esc esc esc esc 2>&3 \
-        && echo -n "and bolusing " && jq .units enact/smb-suggested.json | nonl && echo " units" \
+        || return 1
+        if smb_deficit_blocks suggestion; then
+            echo "Nutrition deficit gate withheld the pending SMB."
+            return 0
+        fi
+        echo -n "and bolusing " && jq .units enact/smb-suggested.json | nonl && echo " units" \
         && ( try_return mdt bolus enact/smb-suggested.json 2>&3 && jq '.  + {"received": true}' enact/smb-suggested.json > enact/bolused.json ) \
         && rm -rf enact/smb-suggested.json
     else
@@ -481,7 +502,7 @@ function refresh_after_bolus_or_enact {
         fi
         # refresh profile if >5m old to give SMB a chance to deliver
         refresh_profile 3
-        refresh_pumphistory_and_meal || return 1
+        refresh_pumphistory_and_reservoir || return 1
         # TODO: check that last pumphistory record is newer than last bolus and refresh again if not
         calculate_iob && determine_basal 2>&3 \
         && cp -up enact/smb-suggested.json enact/suggested.json \
@@ -601,7 +622,7 @@ function maybe_mmtune {
 }
 
 # Refresh pumphistory etc.
-function refresh_pumphistory_and_meal {
+function refresh_pumphistory_and_reservoir {
     retry_return check_status 2>&3 >&4 || return 1
     ( grep -q 12 settings/model.json || \
          test $(jq .suspended monitor/status.json) == true || \
@@ -609,19 +630,36 @@ function refresh_pumphistory_and_meal {
          || { echo; cat monitor/status.json | colorize_json; return 1; }
     try_return invoke_pumphistory_etc || return 1
     try_return invoke_reservoir_etc || return 1
-    echo -n "meal.json "
-    
-    dir_name=~/test_data/oref0-meal$(date +"%Y-%m-%d-%H%M")
-    #echo dir_name = $dir_name
-    # mkdir -p $dir_name
-    #cp monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json $dir_name
-    if ! retry_return run_remote_command 'oref0-meal monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json' > monitor/meal.json.new ; then
-        echo; echo "Couldn't calculate COB"
+    check_clock 2>&3 >&4
+}
+
+function meal_pump_clock_is_current {
+    local captured_at pump_time pump_epoch now
+    captured_at=$(stat -c %Y monitor/clock-zoned.json) || return 1
+    pump_time=$(jq -er 'select(type == "string")' monitor/clock-zoned.json) || return 1
+    [[ "$pump_time" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$ ]] || return 1
+    pump_epoch=$(date -d "$pump_time" +%s) || return 1
+    now=$(date +%s) || return 1
+    (( now >= captured_at && now - captured_at < 60 &&
+       pump_epoch - now > -90 && pump_epoch - now < 90 ))
+}
+
+function refresh_meal_from_pump_clock {
+    if ! meal_pump_clock_is_current; then
+        echo "Meal calculation needs a current pump clock."
+        return 1
+    fi
+    if ! retry_return run_remote_command 'oref0-meal monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json' > monitor/meal.json.new; then
+        echo "Couldn't calculate COB"
+        return 1
+    fi
+    if ! meal_pump_clock_is_current; then
+        echo "Pump clock expired during meal calculation."
         return 1
     fi
     try_return check_cp_meal || return 1
-    echo -n "refreshed: "
-    cat monitor/meal.json | jq -cC .
+    echo -n "meal.json refreshed: "
+    jq -cC . monitor/meal.json
 }
 
 function check_cp_meal {
@@ -634,7 +672,7 @@ function check_cp_meal {
         return 1
     fi
     if jq -e .carbs monitor/meal.json.new >&3; then
-        cp monitor/meal.json.new monitor/meal.json
+        mv monitor/meal.json.new monitor/meal.json
     else
         echo meal.json.new invalid
         return 1
@@ -652,7 +690,6 @@ function calculate_iob {
 }
 
 function invoke_pumphistory_etc {
-    check_clock 2>&3 >&4 || return 1
     read_pumphistory 2>&3  || return 1
     check_tempbasal 2>&3 >&4 || return 1
 }
