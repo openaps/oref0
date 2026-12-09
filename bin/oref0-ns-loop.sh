@@ -28,7 +28,13 @@ main() {
     #pushover_snooze
     ns_temptargets || die "ns_temptargets failed"
     ns_meal_carbs || echo "ns_meal_carbs failed"
+    refresh_smb_deficit || true
     battery_status
+    network_status
+    # openaps-locald: refresh pump status before device status
+    if command -v openaps-locald-refresh-pump-status >/dev/null 2>&1; then
+        openaps-locald-refresh-pump-status --myopenaps-dir "/root/myopenaps" || true
+    fi
     upload
     touch /tmp/ns-loop-completed
     echo Completed oref0-ns-loop at $(date)
@@ -38,6 +44,33 @@ usage "$@" <<EOT
 Usage: $self
 Sync data with Nightscout. Typically runs from crontab.
 EOT
+
+function refresh_smb_deficit {
+    [[ "${NIGHTSCOUT_HOST:-}" == https://* ]] || return 0
+    local bin="$(dirname "$(readlink -f "$0")")"
+    if [[ ! -r "$bin/oref0-smb-deficit.py" ]]; then
+        local pump_loop
+        pump_loop="$(command -v oref0-pump-loop)" || return 0
+        bin="$(dirname "$(readlink -f "$pump_loop")")"
+    fi
+    local helper="$bin/oref0-smb-deficit.py"
+    local fleet="$bin/oref0_smb_deficit_fleet.py"
+    local scope
+    scope="$(NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$fleet" scope)"
+    if [[ "$scope" =~ ^[a-f0-9]{64}$ ]]; then
+        # Bound the indexed search to the beginning of fleet settings publication.
+        local settings_query='find[created_at][$gte]=2026-12-05T00:00:00Z'
+        settings_query="$settings_query&find[device]=openaps-smb-deficit-settings-$scope&count=20"
+        NIGHTSCOUT_STRICT_READ=1 NIGHTSCOUT_DEBUG=0 NIGHTSCOUT_FORMAT=cat timeout 8 \
+            ns-get devicestatus.json "$NIGHTSCOUT_HOST" "$settings_query" 2>/dev/null \
+            | NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$fleet"
+    fi
+    if [[ "$(NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$helper" enabled)" == no ]]; then return 0; fi
+    local query='find[device]=openaps-nutrition-energy&count=5'
+    NIGHTSCOUT_STRICT_READ=1 NIGHTSCOUT_DEBUG=0 timeout 8 \
+        ns-get devicestatus.json "$NIGHTSCOUT_HOST" "$query" 2>/dev/null \
+        | NIGHTSCOUT_HOST="$NIGHTSCOUT_HOST" python3 "$helper" refresh
+}
 
 function pushover_snooze {
     URL=$NIGHTSCOUT_HOST/api/v1/devicestatus.json?count=100
@@ -76,14 +109,14 @@ function get_ns_bg {
     if echo $valid_glucose | grep glucose >/dev/null; then
         echo Found recent valid BG:
         echo $valid_glucose | colorize_json '.[0] | { glucose: .glucose, dateString: .dateString }'
-        cp -pu cgm/ns-glucose.json cgm/glucose.json
+        atomic_copy_if_newer cgm/ns-glucose.json cgm/glucose.json || return 1
     else
         echo No recent valid BG found. Most recent:
         cat cgm/ns-glucose.json | colorize_json '.[0] | { glucose: .glucose, dateString: .dateString }'
     fi
 
     # copy cgm/glucose.json over to monitor/glucose.json if it's newer
-    cp -pu cgm/glucose.json monitor/glucose.json
+    atomic_copy_if_newer cgm/glucose.json monitor/glucose.json || return 1
     cat monitor/glucose.json | colorize_json '.[0] | { sgv: .sgv, dateString: .dateString }'
 }
 
@@ -130,41 +163,18 @@ function ns_temptargets {
     fi
 }
 
-# openaps report invoke monitor/carbhistory.json; oref0-meal monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json > monitor/meal.json.new; grep -q COB monitor/meal.json.new && mv monitor/meal.json.new monitor/meal.json; exit 0
+# Leave meal.json to the pump loop, which reads the pump clock.
 function ns_meal_carbs {
     #openaps report invoke monitor/carbhistory.json >/dev/null
     nightscout ns $NIGHTSCOUT_HOST $API_SECRET carb_history > monitor/carbhistory.json.new
     cat monitor/carbhistory.json.new | jq .[0].carbs | egrep "[0-9]" >/dev/null && mv monitor/carbhistory.json.new monitor/carbhistory.json
-    
-    dir_name=~/test_data/oref0-meal$(date +"%Y-%m-%d-%H%M")
-    #echo dir_name = $dir_name
-    # mkdir -p $dir_name
-    #cp monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json $dir_name
-    
-    
-    run_remote_command 'oref0-meal monitor/pumphistory-24h-zoned.json settings/profile.json monitor/clock-zoned.json monitor/glucose.json settings/basal_profile.json monitor/carbhistory.json' > monitor/meal.json.new
-    #grep -q COB monitor/meal.json.new && mv monitor/meal.json.new monitor/meal.json
-    check_cp_meal || return 1
-    echo -n "Refreshed carbhistory; COB: "
-    grep COB monitor/meal.json | jq .mealCOB
+    # openaps-locald: merge local carbs before meal
+    if command -v openaps-locald-merge-carbs >/dev/null 2>&1; then
+        openaps-locald-merge-carbs --myopenaps-dir "/root/myopenaps"
+    fi
+    return 0
 }
 
-function check_cp_meal {
-    if ! [ -s monitor/meal.json.new ]; then
-        echo meal.json.new not found
-        return 1
-    fi
-    if grep "Could not parse input data" monitor/meal.json.new; then
-        return 1
-    fi
-    if ! jq -e .carbs monitor/meal.json.new &>/dev/null; then
-        echo meal.json.new invalid:
-        cat monitor/meal.json.new
-        return 1
-    fi
-    cp monitor/meal.json.new monitor/meal.json
-    #cat monitor/meal.json | jq -C -c .
-}
 #sudo ~/src/EdisonVoltage/voltage json batteryVoltage battery > monitor/edison-battery.json
 function battery_status {
     if [ -e ~/src/EdisonVoltage/voltage ]; then
@@ -179,6 +189,13 @@ function battery_status {
           echo '{"batteryVoltage":3680, "battery":50}' | tee monitor/edison-battery.json
         fi
     fi
+}
+
+# Publish only affirmative infrastructure Wi-Fi evidence. Unknown includes
+# Bluetooth/USB tethering and hotspot mode, so consumers must not infer Wi-Fi
+# merely because Nightscout is reachable.
+function network_status {
+    /root/bin/rig-power-network-status.sh > monitor/network-status.json
 }
 
 # echo -n Upload && ( openaps upload-ns-status; openaps upload-pumphistory-entries; openaps upload-recent-treatments ) 2>/dev/null >/dev/null && echo ed
@@ -201,6 +218,7 @@ function upload_ns_status {
     fi
     ns_status_file_name=ns-status$(date +"%Y-%m-%d-%T").json
     format_ns_status $ns_status_file_name && grep iob upload/$ns_status_file_name >/dev/null || die "Couldn't generate ns-status.json"
+    /usr/local/bin/openaps-smb-status "upload/$ns_status_file_name" enact/bolused.json || true
     # Delete files older than 24 hours.
     find upload -maxdepth 1 -mmin +1440 -type f -name "ns-status*.json" -delete
     # Upload the files one by one according to their order.
@@ -220,9 +238,9 @@ function upload_ns_status {
 # first parameter - ns_status file name
 function format_ns_status {
     if [ -s monitor/edison-battery.json ]; then
-        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json' > upload/$1
+        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json --network monitor/network-status.json' > upload/$1
     else
-        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json' > upload/$1
+        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --network monitor/network-status.json' > upload/$1
     fi
 }
 
