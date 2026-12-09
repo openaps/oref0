@@ -130,17 +130,6 @@ with open(path, "r") as f:
 print("true" if config.get("materialize_bg_readings") else "false")
 PY
 )"
-MATERIALIZE_BGS_ENABLED="$(
-  python3 - "${CONFIG_FILE}" <<'PY'
-import json
-import sys
-
-path = sys.argv[1]
-with open(path, "r") as f:
-    config = json.load(f)
-print("true" if config.get("materialize_bg_readings") else "false")
-PY
-)"
 if [ "${MERGE_CARBS_ENABLED}" = "true" ] && [ -f /root/src/oref0/bin/oref0-ns-loop.sh ]; then
   /usr/local/bin/openaps-locald-install-carb-hook.sh "${MYOPENAPS_DIR}" /root/src/oref0/bin/oref0-ns-loop.sh apply || \
     echo "Warning: failed to install carb merge hook" >&2
@@ -177,14 +166,6 @@ for line in lines:
     stripped = line.lstrip()
     if "/usr/local/bin/Logger" in line and not stripped.startswith("#"):
         out.append("# openaps-locald disabled for BLE coexistence: " + line)
-        changed = True
-    elif (
-        disable_offline_tt
-        and not stripped.startswith("#")
-        and "oref0-append-local-temptarget 120 10" in line
-        and "iwgetid" in line
-    ):
-        out.append("# openaps-locald disabled offline xdripjs temp target: " + line)
         changed = True
     elif (
         disable_offline_tt
