@@ -62,13 +62,26 @@ function uploaderStatus (status, cwd, uploader_input) {
     }
 }
 
+function networkStatus (status, cwd, network_input) {
+    var network = requireWithTimestamp(cwd + network_input);
+    if (network) {
+        status.network = network;
+        status.uploader = status.uploader || {};
+        status.uploader.network = network;
+        status.openaps = status.openaps || {};
+        status.openaps.network = network;
+        status.preferences = status.preferences || {};
+        status.preferences.rig_network = network;
+    }
+}
+
 
 
 
 var ns_status = function ns_status(argv_params) {
 
     var argv = require('yargs')(argv_params)
-        .usage("$0 <clock.json> <iob.json> <suggested.json> <enacted.json> <battery.json> <reservoir.json> <status.json> [--uploader uploader.json] [mmtune.json] [--preferences preferences.json]")
+        .usage("$0 <clock.json> <iob.json> <suggested.json> <enacted.json> <battery.json> <reservoir.json> <status.json> [--uploader uploader.json] [--network network.json] [mmtune.json] [--preferences preferences.json]")
         .option('preferences', {
             alias: 'p',
             nargs: 1,
@@ -79,6 +92,12 @@ var ns_status = function ns_status(argv_params) {
             alias: 'u',
             nargs: 1,
             describe: "Uploader battery status",
+            default: false
+        })
+        .option('network', {
+            alias: 'n',
+            nargs: 1,
+            describe: "Uploader network status",
             default: false
         })
         .strict(true)
@@ -102,6 +121,7 @@ var ns_status = function ns_status(argv_params) {
     var mmtune_input = inputs[7];
     var preferences_input = params.preferences;
     var uploader_input = params.uploader;
+    var network_input = params.network;
 
     if (inputs.length < 7 || inputs.length > 8) {
         argv.showHelp();
@@ -178,6 +198,10 @@ var ns_status = function ns_status(argv_params) {
 
         if (uploader_input) {
             uploaderStatus(status, cwd, uploader_input);
+        }
+
+        if (network_input) {
+            networkStatus(status, cwd, network_input);
         }
 
         return JSON.stringify(status);

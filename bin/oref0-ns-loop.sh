@@ -30,6 +30,9 @@ main() {
     ns_temptargets || die "ns_temptargets failed"
     ns_meal_carbs || echo "ns_meal_carbs failed"
     battery_status
+    if [ -x /root/bin/rig-power-network-status.sh ]; then
+        network_status
+    fi
     # openaps-locald: refresh pump status before device status
     if command -v openaps-locald-refresh-pump-status >/dev/null 2>&1; then
         openaps-locald-refresh-pump-status --myopenaps-dir "/root/myopenaps" || true
@@ -108,14 +111,14 @@ function get_ns_bg {
     if echo $valid_glucose | grep glucose >/dev/null; then
         echo Found recent valid BG:
         echo $valid_glucose | colorize_json '.[0] | { glucose: .glucose, dateString: .dateString }'
-        cp -pu cgm/ns-glucose.json cgm/glucose.json
+        atomic_copy_if_newer cgm/ns-glucose.json cgm/glucose.json || return 1
     else
         echo No recent valid BG found. Most recent:
         cat cgm/ns-glucose.json | colorize_json '.[0] | { glucose: .glucose, dateString: .dateString }'
     fi
 
     # copy cgm/glucose.json over to monitor/glucose.json if it's newer
-    cp -pu cgm/glucose.json monitor/glucose.json
+    atomic_copy_if_newer cgm/glucose.json monitor/glucose.json || return 1
     cat monitor/glucose.json | colorize_json '.[0] | { sgv: .sgv, dateString: .dateString }'
 }
 
@@ -190,6 +193,13 @@ function battery_status {
     fi
 }
 
+# Publish only affirmative infrastructure Wi-Fi evidence. Unknown includes
+# Bluetooth/USB tethering and hotspot mode, so consumers must not infer Wi-Fi
+# merely because Nightscout is reachable.
+function network_status {
+    /root/bin/rig-power-network-status.sh > monitor/network-status.json
+}
+
 # echo -n Upload && ( openaps upload-ns-status; openaps upload-pumphistory-entries; openaps upload-recent-treatments ) 2>/dev/null >/dev/null && echo ed
 function upload {
     upload_ns_status
@@ -230,12 +240,13 @@ function upload_ns_status {
 # first parameter - ns_status file name
 function format_ns_status {
     if [ -s monitor/edison-battery.json ]; then
-        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json' > upload/$1
+        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json --network monitor/network-status.json' > upload/$1
     else
-        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json' > upload/$1
+        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --network monitor/network-status.json' > upload/$1
     fi
     # Power network telemetry is independent of therapy content.
     local network_evidence status_tmp
+    [ -x /root/.config/openaps-power-test/network-evidence.sh ] || return 0
     network_evidence=$(/root/.config/openaps-power-test/network-evidence.sh) || return 0
     status_tmp=$(mktemp "upload/.power-status.XXXXXX") || return 0
     if jq --argjson network "$network_evidence" '.uploader.network = $network' "upload/$1" > "$status_tmp"; then

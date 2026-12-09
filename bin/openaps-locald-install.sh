@@ -91,6 +91,17 @@ with open(path, "r") as f:
 print("true" if config.get("merge_local_carbs_into_monitor") else "false")
 PY
 )"
+MATERIALIZE_BGS_ENABLED="$(
+  python3 - "${CONFIG_FILE}" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "r") as f:
+    config = json.load(f)
+print("true" if config.get("materialize_bg_readings") else "false")
+PY
+)"
 if [ "${MERGE_CARBS_ENABLED}" = "true" ] && [ -f /root/src/oref0/bin/oref0-ns-loop.sh ]; then
   /usr/local/bin/openaps-locald-install-carb-hook.sh "${MYOPENAPS_DIR}" /root/src/oref0/bin/oref0-ns-loop.sh apply || \
     echo "Warning: failed to install carb merge hook" >&2
@@ -106,7 +117,7 @@ else
   systemctl disable --now openaps-locald-sync-xdripjs.timer >/dev/null 2>&1 || true
   if crontab -l >/tmp/openaps-locald-crontab.before 2>/dev/null; then
     set +e
-    python3 - <<'PY'
+    OPENAPS_LOCALD_DISABLE_OFFLINE_TT="${MATERIALIZE_BGS_ENABLED}" python3 - <<'PY'
 from __future__ import print_function
 
 import io
@@ -115,6 +126,7 @@ import os
 source = "/tmp/openaps-locald-crontab.before"
 target = "/tmp/openaps-locald-crontab.after"
 changed = False
+disable_offline_tt = os.environ.get("OPENAPS_LOCALD_DISABLE_OFFLINE_TT") == "true"
 with io.open(source, "r", encoding="utf-8") as f:
     lines = f.readlines()
 out = []
@@ -122,6 +134,14 @@ for line in lines:
     stripped = line.lstrip()
     if "/usr/local/bin/Logger" in line and not stripped.startswith("#"):
         out.append("# openaps-locald disabled for BLE coexistence: " + line)
+        changed = True
+    elif (
+        disable_offline_tt
+        and not stripped.startswith("#")
+        and "oref0-append-local-temptarget 120 10" in line
+        and "iwgetid" in line
+    ):
+        out.append("# openaps-locald disabled offline xdripjs temp target: " + line)
         changed = True
     else:
         out.append(line)
