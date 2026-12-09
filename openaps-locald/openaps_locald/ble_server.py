@@ -596,9 +596,6 @@ class Characteristic(dbus.service.Object):
                                 Characteristic._read_buffers.pop(key, None)
                             else:
                                 Characteristic._read_buffers[key] = (chunks, next_index, time.time())
-                            record_progress = getattr(self, "_record_read_progress", None)
-                            if callable(record_progress):
-                                record_progress(next_index, len(chunks))
                             return _bytes_to_dbus_array(chunk)
             data = bytes(bytearray(self._read_value(options)))
             if device and len(data) > _ATT_CHUNK:
@@ -606,13 +603,7 @@ class Characteristic(dbus.service.Object):
                 if len(chunks) > 1:
                     with Characteristic._read_buffers_lock:
                         Characteristic._read_buffers[(device, self.uuid)] = (chunks, 1, time.time())
-                record_progress = getattr(self, "_record_read_progress", None)
-                if callable(record_progress):
-                    record_progress(1, len(chunks))
                 return _bytes_to_dbus_array(chunks[0])
-            record_progress = getattr(self, "_record_read_progress", None)
-            if callable(record_progress):
-                record_progress(1, 1)
             return _bytes_to_dbus_array(data)
         finally:
             if state_lock is not None:
@@ -701,8 +692,7 @@ class _BLETLSRelaySession(object):
     def enqueue(self, value):
         if self.closed.is_set():
             raise BLETLSRelayError("relay unavailable")
-        # Empty ATT polls must drain queued responses even after socket EOF.
-        # They are not socket writes and must not consume outbound capacity.
+        # Empty ATT polls must drain final queued TLS output after socket EOF.
         if not value:
             return
         if self.failed.is_set():
@@ -751,13 +741,11 @@ class _BLETLSRelaySession(object):
         try:
             self.relay.open()
             _ble_log("authorization TLS relay loopback upgraded read_limit=%d" % read_limit)
-            last_send_at = None
             while not self.closed.is_set():
                 try:
                     while True:
                         value = self.outbound.get_nowait()
                         self.relay.send(value)
-                        last_send_at = time.monotonic()
                         self.socket_send_count += 1
                         if self.socket_send_count <= 40:
                             _ble_log("authorization TLS relay socket tx count=%d bytes=%d" %
@@ -765,9 +753,7 @@ class _BLETLSRelaySession(object):
                 except Empty:
                     pass
                 value = self.relay.receive(
-                    read_limit,
-                    timeout=self._receive_poll_timeout(last_send_at, time.monotonic()),
-                    timeout_is_empty=True)
+                    read_limit, timeout=0.1, timeout_is_empty=True)
                 if value is not None:
                     self.socket_receive_count += 1
                     if self.socket_receive_count <= 40:
@@ -806,16 +792,6 @@ class _BLETLSRelaySession(object):
             self.relay.close()
             self.stopped.set()
 
-    @staticmethod
-    def _receive_poll_timeout(last_send_at, now):
-        # One worker handles both directions. During fragmented phone TLS
-        # flights, a long socket wait delays forwarding the next ATT write.
-        # Poll briefly for one second after a send, then back off when idle.
-        # Queue bounds, TLS deadlines and disconnect handling are unchanged.
-        if last_send_at is not None and 0 <= now - last_send_at < 1.0:
-            return 0.01
-        return 0.1
-
     def close(self):
         self.closed.set()
         self.relay.close()
@@ -844,7 +820,6 @@ class RigBridge(object):
         self.http_endpoint = _advertised_http_endpoint(config)
         self.started_at = _utc_now()
         self.last_rig_info_read_at = None
-        self.rig_info_read_trace = []
         self.last_status_read_at = None
         self.last_pumphistory_read_at = None
         self.last_device_status_read_at = None
@@ -1172,12 +1147,9 @@ class RigBridge(object):
     def prepare_authorization_ack_read(self, connection_id):
         """Bridge the legacy BlueZ write/read Device1 path split once.
 
-        The response is a signed AUTH_ACK or an untrusted enrollment hint.
-        Enrollment results are request-correlated transport replies, never
-        admission proof; independent Nightscout readback remains required.
-        Giving either to a different ReadValue path cannot authorize that
-        reader or expose a signing key. Recovery readiness is excluded because
-        it primes a same-connection TLS stream.
+        The response is an already signed AUTH_ACK bound to the original
+        phone's fresh challenges and session.  Giving it to a different
+        ReadValue path cannot authorize that reader or expose a signing key.
         It is nevertheless one-shot, short-lived, and cleared on the writer's
         disconnect so a nearby reader can at most cause a retry, never gain an
         authorization capability.  Signed event ACKs never use this path.
@@ -1199,13 +1171,9 @@ class RigBridge(object):
                 self._authorization_ack_handoff = None
                 return False
             existing = self._acks_by_connection.get(connection_id)
-            # An old untrusted carrier hint must not pin this stable read path.
-            # Callers still require exact request correlation and NS proof.
-            # Signed ACKs, clinical ACKs and same-connection recovery stay protected.
             if existing is not None and not (
-                (existing.get("schema") == "openaps.local.event_ack.v1" and
-                 existing.get("ack_status") == "idle") or
-                existing.get("schema") == BLE_ENROLLMENT_RESULT_SCHEMA
+                existing.get("schema") == "openaps.local.event_ack.v1" and
+                existing.get("ack_status") == "idle"
             ):
                 return False
             # A read path can still hold chunks from an old legacy ACK.  Clear
@@ -1272,7 +1240,6 @@ class RigBridge(object):
             payload["capabilities"].append("authorization_tls_relay_packed_reads_v1")
         if self.config.get("ble_background_wake_enabled") is True:
             payload["capabilities"].append(BLE_BACKGROUND_WAKE_CAPABILITY)
-            payload["capabilities"].append("maintenance_deflate_raw_v1")
         # This is a legacy BLE read path. Never take the cross-process trust
         # store flock here; background reconciliation owns cache refreshes.
         carrier_ready = bool(
@@ -1515,7 +1482,7 @@ class RigBridge(object):
             while len(self._acks_by_connection) > self._maximum_connection_states:
                 self._acks_by_connection.popitem(last=False)
             self.last_ack = ack
-            if schema in (AUTH_ACK_SCHEMA, BLE_ENROLLMENT_RESULT_SCHEMA):
+            if schema == AUTH_ACK_SCHEMA:
                 self._authorization_ack_handoff = {
                     "ack": ack,
                     "origin_connection_id": connection_id,
@@ -1758,14 +1725,6 @@ class RigInfoCharacteristic(Characteristic):
         super(RigInfoCharacteristic, self).__init__(bus, service.bus_name, index, BLE_INFO_CHAR_UUID, service, ["read"])
         self.bridge = bridge
 
-    def _record_read_progress(self, completed_chunks, expected_chunks):
-        # Only timestamps and counts; never device paths, payloads or keys.
-        trace = getattr(self.bridge, "rig_info_read_trace", [])
-        trace.append({"at_ms": int(time.time() * 1000),
-                      "completed_chunks": completed_chunks,
-                      "expected_chunks": expected_chunks})
-        self.bridge.rig_info_read_trace = trace[-64:]
-
     def _read_value(self, options):
         self.bridge.last_rig_info_read_at = _utc_now()
         connection_id = str(options.get("device", "")) if options else ""
@@ -1944,8 +1903,6 @@ class AckCharacteristic(Characteristic):
                      (AUTH_ACK_SCHEMA, BLE_ENROLLMENT_RESULT_SCHEMA,
                       BLE_RECOVERY_READY_SCHEMA)
                      else "event_ack")
-        _ble_log("ack read kind=%s idle=%s" % (
-            operation, ack.get("ack_status") == "idle"))
         self.bridge.require_legacy_ble(operation)
         return _bytes_to_dbus_array(_json_bytes(ack))
 
@@ -2206,7 +2163,6 @@ class LocalBleApplication(object):
             "advertisement_backend": self.advertisement_backend or "external",
             "advertise_enabled": bool(self.config.get("advertise_enabled")),
             "last_rig_info_read_at": bridge.last_rig_info_read_at,
-            "rig_info_read_trace": list(getattr(bridge, "rig_info_read_trace", [])),
             "last_status_read_at": bridge.last_status_read_at,
             "last_pumphistory_read_at": bridge.last_pumphistory_read_at,
             "last_device_status_read_at": bridge.last_device_status_read_at,

@@ -76,12 +76,8 @@ class BoundedProofTransport:
             raise NightscoutAuthorizationError("malformed_response") from None
 
     def request_bytes(self, method, path, body=None, bearer=None, query=None, api_secret=None):
-        if self._cancelled.is_set():
+        if self._cancelled.is_set() or self._unreaped is not None:
             raise NightscoutAuthorizationError("proof_transport_cancelled")
-        # A timed-out child quarantines capacity, not the owner's lifetime.
-        # Never replay its request; allow a new request only after terminal reap.
-        if self._unreaped is not None and not self.reap_cancelled_worker():
-            raise NightscoutAuthorizationError("proof_transport_busy")
         payload = json.dumps({"base_url": self._base_url, "method": method, "path": path,
             "body": body, "bearer": bearer, "query": query, "api_secret": api_secret,
             "allow_insecure_http": self._allow_insecure_http},
@@ -133,7 +129,7 @@ class BoundedProofTransport:
             finally:
                 if process is not None and process.poll() is None:
                     self._unreaped = process
-                    # Explicit cancel() is irreversible; delayed reap alone is not.
+                    self._cancelled.set()
                 if admitted and self._unreaped is None:
                     _WORKERS.release()
                 self._operation.release()
