@@ -29,6 +29,10 @@ main() {
     ns_temptargets || die "ns_temptargets failed"
     ns_meal_carbs || echo "ns_meal_carbs failed"
     battery_status
+    # openaps-locald: refresh pump status before device status
+    if command -v openaps-locald-refresh-pump-status >/dev/null 2>&1; then
+        openaps-locald-refresh-pump-status --myopenaps-dir "/root/myopenaps" || true
+    fi
     upload
     touch /tmp/ns-loop-completed
     echo Completed oref0-ns-loop at $(date)
@@ -135,6 +139,10 @@ function ns_meal_carbs {
     #openaps report invoke monitor/carbhistory.json >/dev/null
     nightscout ns $NIGHTSCOUT_HOST $API_SECRET carb_history > monitor/carbhistory.json.new
     cat monitor/carbhistory.json.new | jq .[0].carbs | egrep "[0-9]" >/dev/null && mv monitor/carbhistory.json.new monitor/carbhistory.json
+    # openaps-locald: merge local carbs before meal
+    if command -v openaps-locald-merge-carbs >/dev/null 2>&1; then
+        openaps-locald-merge-carbs --myopenaps-dir "/root/myopenaps"
+    fi
     
     dir_name=~/test_data/oref0-meal$(date +"%Y-%m-%d-%H%M")
     #echo dir_name = $dir_name
@@ -223,6 +231,18 @@ function format_ns_status {
         run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json' > upload/$1
     else
         run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json' > upload/$1
+    fi
+    # Temporary power-warning field test: current, enrolled home Wi-Fi only.
+    # Preserve the original status if optional connectivity enrichment fails.
+    if [ -x /root/.config/openaps-power-test/network-evidence.sh ]; then
+        local network_evidence status_tmp
+        network_evidence=$(/root/.config/openaps-power-test/network-evidence.sh) || return 0
+        status_tmp=$(mktemp "upload/.power-status.XXXXXX") || return 0
+        if jq --argjson network "$network_evidence" '.uploader.network = $network' "upload/$1" > "$status_tmp"; then
+            mv "$status_tmp" "upload/$1"
+        else
+            rm -f "$status_tmp"
+        fi
     fi
 }
 
