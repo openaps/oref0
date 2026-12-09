@@ -3,7 +3,7 @@ import math
 import struct
 
 from .authorization_tls import MAX_CERTIFICATE, MAX_PENDING_WIRE, MAX_WIRE, TLSError
-from .recovery_tls import RecoveryHello, RecoveryReservation, RecoveryTLSServer
+from .recovery_tls import ColdRecoveryWitness, RecoveryHello, RecoveryReservation, RecoveryTLSServer
 
 
 class RecoveryWitnessStream(object):
@@ -23,7 +23,7 @@ class RecoveryWitnessStream(object):
                 raise TLSError("invalid recovery witness clock")
             self.token = pool.acquire(None)
             self.reservation = RecoveryReservation(pool, self.token, self.created, clock=clock)
-            self.admission, self.witness = registry.recovery_witness(
+            self.admission, self.witness = registry.witness_session(
                 peer_credential_id, peer_public_key_der)
             self.output.extend(local_hello.encode())
             if (not isinstance(local_hello, RecoveryHello) or local_hello.role != 2 or
@@ -45,6 +45,8 @@ class RecoveryWitnessStream(object):
         self.output.clear()
         if self.engine is not None:
             self.engine.close()
+        if isinstance(self.witness, ColdRecoveryWitness):
+            self.witness.cancel()
 
     def tick(self):
         try:
@@ -107,6 +109,14 @@ class RecoveryWitnessStream(object):
     def close_required(self):
         return self.closed or (self.engine is not None and self.engine.close_required)
 
+    def commit_completed_witness(self):
+        # The socket adapter calls this after the response was written and
+        # the transport closed. Cancellation and premature EOF skip it.
+        if isinstance(self.witness, ColdRecoveryWitness):
+            if self.closed or self.engine is None or self.output:
+                raise TLSError("cold recovery response incomplete")
+            self.witness.promote(self.witness, self.engine)
+
     def transport_terminated(self):
         if self.terminal:
             raise TLSError("recovery witness terminal replay")
@@ -117,6 +127,8 @@ class RecoveryWitnessStream(object):
             self.reservation.transport_terminated()
             self.reservation = None
             self.closed = True
+            if isinstance(self.witness, ColdRecoveryWitness):
+                self.witness.cancel()
             return None
         except Exception:
             self._fail()

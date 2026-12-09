@@ -99,11 +99,17 @@ def _admission(value):
     return binding, key
 
 
+class ColdRecoveryWitness:
+    """Lifecycle callbacks for an exact archived peer, with no clinical authority."""
+    def __init__(self, promote, cancel):
+        self.promote, self.cancel = promote, cancel
+
+
 class RecoveryTLSServer(object):
     """One request/response; caller-provided admission is never manufactured here.
 
-    Witness must be the admission owner's independently tracked exact-peer
-    continuity. No authenticated_direct_contact call occurs in this protocol.
+    A warm witness uses live continuity. A cold witness signs only after
+    exact-key mutual TLS and a valid scoped request on this socket.
     close_required tells the physical owner to terminate, not upgrade in place.
     close() intentionally does NOT release the retained shared reservation.
     """
@@ -118,7 +124,7 @@ class RecoveryTLSServer(object):
             reservation.require_held()
             self.binding, self.key = _admission(admission())
             reservation.bind(self.binding[2])
-            if not isinstance(witness, BoundContinuity):
+            if not isinstance(witness, (BoundContinuity, ColdRecoveryWitness)):
                 raise TLSError("recovery witness unavailable")
             self.peer = RecoveryHello.decode(peer_frame, openssl_path=identity.openssl_path,
                                              lock_path=identity.openssl_lock_path)
@@ -156,8 +162,15 @@ class RecoveryTLSServer(object):
         if self.ready and (self.tls.getpeercert(binary_form=True) != self.peer.der or
                            self.tls.selected_alpn_protocol() != ALPN):
             raise TLSError("recovery TLS binding changed")
-        if self.responded:
+        if self.responded and isinstance(self.witness, BoundContinuity):
             self.witness.require_current(self.binding)
+
+    def require_completed_witness(self, witness, admission):
+        self._check()
+        if (not isinstance(witness, ColdRecoveryWitness) or witness is not self.witness or
+                not self.ready or not self.responded or not self.close_required or
+                self.outgoing.pending or _admission(admission) != (self.binding, self.key)):
+            raise TLSError("cold recovery response incomplete")
 
     def tick(self):
         try:
@@ -245,7 +258,15 @@ class RecoveryTLSServer(object):
             "requester_device_kind", "witness_credential_id", "witness_device_kind"))
         if actual != expected:
             raise TLSError("recovery request binding")
-        response = self.witness.witness_response(request, self.identity, self.binding)
+        if isinstance(self.witness, ColdRecoveryWitness):
+            # A successful pinned mutual TLS handshake and a scoped request
+            # prove current key possession. No old contact time is reused.
+            if not self.ready:
+                raise TLSError("cold recovery TLS incomplete")
+            response = recovery_challenge.signed_response(
+                request, self.identity, self.binding[0], "rig", 0)
+        else:
+            response = self.witness.witness_response(request, self.identity, self.binding)
         self._check()
         encoded = json.dumps(response, sort_keys=True, separators=(",", ":")).encode("ascii")
         if not 0 < len(encoded) <= 4096:
@@ -253,6 +274,14 @@ class RecoveryTLSServer(object):
         frame = struct.pack("!I", len(encoded)) + encoded
         if self.tls.write(frame) != len(frame):
             raise TLSError("recovery response partial write")
+        # The witness socket closes after this final flight drains. Include
+        # TLS close_notify so the requester can distinguish the complete
+        # authenticated response from transport truncation. MemoryBIO queues
+        # the alert before waiting for the requester's reciprocal shutdown.
+        try:
+            self.tls.unwrap()
+        except ssl.SSLWantReadError:
+            pass
         self.pending.clear()
 
     def _output_bound(self):

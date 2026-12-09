@@ -29,6 +29,8 @@ except ImportError:
 
 from .ble_protocol import (
     BLE_ACK_CHAR_UUID,
+    BLE_BACKGROUND_WAKE_CHAR_UUID,
+    BLE_BACKGROUND_WAKE_CAPABILITY,
     BLE_BG_READINGS_CHAR_UUID,
     BLE_DEVICE_STATUS_CHAR_UUID,
     BLE_EVENT_CHAR_UUID,
@@ -39,14 +41,23 @@ from .ble_protocol import (
     BLE_TLS_RX_CHAR_UUID,
     BLE_TLS_TX_CHAR_UUID,
     MAX_TLS_RELAY_FRAME_BYTES,
+    MAX_PACKED_TLS_RELAY_FRAME_BYTES,
+    PACKED_TLS_RELAY_IO_SCHEMA,
+    SCOPED_TLS_RELAY_FRAME_SCHEMA,
+    SCOPED_TLS_RELAY_READY_SCHEMA,
+    SCOPED_TLS_RELAY_START_SCHEMA,
+    SCOPED_TLS_RELAY_START_SCHEMAS,
     BleChunkAssembler,
     BleProtocolError,
     decode_ble_payload,
-    decode_tls_relay_frame,
+    decode_tls_relay_request,
     encode_tls_relay_frame,
     payload_to_json_bytes,
 )
 from .ble_tls_relay import BLETLSRelay, BLETLSRelayError
+from . import recovery_http_prelude
+from .device_identity import credential_id_for_public_key
+from .ble_wake import BackgroundWakeTicker, wake_interval
 from .bg_readings import read_bg_readings_payload
 from .authorization_protocol import (
     AUTH_ACK_SCHEMA,
@@ -90,6 +101,8 @@ BLE_ENROLLMENT_CARRIER_SCHEMA = "openaps.ble.enrollment-carrier.v1"
 BLE_ENROLLMENT_RESULT_SCHEMA = "openaps.ble.enrollment-result.v1"
 BLE_RECOVERY_CARRIER_SCHEMA = "openaps.ble.recovery-carrier.v1"
 BLE_RECOVERY_READY_SCHEMA = "openaps.ble.recovery-ready.v1"
+BLE_COMPACT_RECOVERY_CAPABILITY = "authorization_ble_compact_recovery_v1"
+BLE_COMPACT_RECOVERY_AVAILABLE = recovery_http_prelude.SCHEMA == "openaps.http-recovery-prelude.v2"
 
 
 try:
@@ -212,6 +225,40 @@ def _ack_summary(ack):
         details.get("materialization"),
         details.get("duplicate"),
     )
+
+
+def _decode_compact_recovery_prelude(encoded, witness_credential_id):
+    """Restore the exact canonical selector for the existing signed verifier."""
+    if (not BLE_COMPACT_RECOVERY_AVAILABLE or
+            not isinstance(encoded, _TEXT_TYPES) or len(encoded) > 292 or
+            not isinstance(witness_credential_id, _TEXT_TYPES) or len(witness_credential_id) != 64):
+        raise BleProtocolError("invalid compact BLE recovery carrier")
+    try:
+        packed = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except ValueError:
+        raise BleProtocolError("invalid compact BLE recovery carrier")
+    # 32-byte authority hash, 91-byte P-256 SPKI, 16-byte nonce, 8-byte
+    # big-endian time in milliseconds, then the original DER signature.
+    if not 155 <= len(packed) <= 219 or base64.b64encode(packed).decode("ascii") != encoded:
+        raise BleProtocolError("invalid compact BLE recovery carrier")
+    key = packed[32:123]
+    issued_ms = int.from_bytes(packed[139:147], byteorder="big")
+    if issued_ms > (1 << 63) - 1:
+        raise BleProtocolError("invalid compact BLE recovery carrier")
+    return _json_bytes({
+        "schema": recovery_http_prelude.SCHEMA,
+        "authority_context_id": "ns_" + packed[:32].hex(),
+        "requester_credential_id": credential_id_for_public_key(key),
+        "requester_device_kind": "phone",
+        "requester_public_key_der": base64.b64encode(key).decode("ascii"),
+        "witness_credential_id": witness_credential_id,
+        "witness_device_kind": "rig",
+        "method": "GET", "path": "/v3/recovery",
+        "issued_at_ms": str(issued_ms),
+        "expires_at_ms": str(issued_ms + int(recovery_http_prelude.LIFETIME_SECONDS * 1000)),
+        "nonce": str(uuid.UUID(bytes=packed[123:139])),
+        "signature": base64.b64encode(packed[147:]).decode("ascii"),
+    })
 
 
 def _primary_ipv4_address():
@@ -549,6 +596,9 @@ class Characteristic(dbus.service.Object):
                                 Characteristic._read_buffers.pop(key, None)
                             else:
                                 Characteristic._read_buffers[key] = (chunks, next_index, time.time())
+                            record_progress = getattr(self, "_record_read_progress", None)
+                            if callable(record_progress):
+                                record_progress(next_index, len(chunks))
                             return _bytes_to_dbus_array(chunk)
             data = bytes(bytearray(self._read_value(options)))
             if device and len(data) > _ATT_CHUNK:
@@ -556,7 +606,13 @@ class Characteristic(dbus.service.Object):
                 if len(chunks) > 1:
                     with Characteristic._read_buffers_lock:
                         Characteristic._read_buffers[(device, self.uuid)] = (chunks, 1, time.time())
+                record_progress = getattr(self, "_record_read_progress", None)
+                if callable(record_progress):
+                    record_progress(1, len(chunks))
                 return _bytes_to_dbus_array(chunks[0])
+            record_progress = getattr(self, "_record_read_progress", None)
+            if callable(record_progress):
+                record_progress(1, 1)
             return _bytes_to_dbus_array(data)
         finally:
             if state_lock is not None:
@@ -619,8 +675,13 @@ class _BLETLSRelayPending(BLETLSRelayError):
 
 class _BLETLSRelaySession(object):
     """One bounded worker owns all potentially blocking relay socket I/O."""
-    def __init__(self, relay, generation):
+    def __init__(self, relay, generation, initiating_schema=None, binding=None):
         self.relay = relay
+        self.binding = binding
+        self.binding_ready_pending = binding is not None
+        self.packed_reads = initiating_schema is not None
+        self.write_limit = (MAX_PACKED_TLS_RELAY_FRAME_BYTES if initiating_schema == PACKED_TLS_RELAY_IO_SCHEMA
+                            else MAX_TLS_RELAY_FRAME_BYTES)
         self.generation = generation
         self.outbound = Queue(maxsize=32)
         self.inbound = Queue(maxsize=32)
@@ -630,7 +691,6 @@ class _BLETLSRelaySession(object):
         self.socket_receive_count = 0
         self.closed = threading.Event()
         self.failed = threading.Event()
-        self.peer_eof = threading.Event()
         self.stopped = threading.Event()
         self.worker = threading.Thread(target=self._run, name="ble-tls-relay")
         self.worker.daemon = True
@@ -639,13 +699,13 @@ class _BLETLSRelaySession(object):
         self.worker.start()
 
     def enqueue(self, value):
-        if self.closed.is_set() or self.failed.is_set():
+        if self.closed.is_set():
             raise BLETLSRelayError("relay unavailable")
-        if self.peer_eof.is_set():
-            # Empty ATT writes are response polls, not socket application data.
-            # Permit them while the bounded final ciphertext queue is drained.
-            if value == b"":
-                return
+        # Empty ATT polls must drain queued responses even after socket EOF.
+        # They are not socket writes and must not consume outbound capacity.
+        if not value:
+            return
+        if self.failed.is_set():
             raise BLETLSRelayError("relay unavailable")
         try:
             self.outbound.put_nowait(value)
@@ -653,20 +713,30 @@ class _BLETLSRelaySession(object):
             raise BLETLSRelayError("relay outbound queue full")
 
     def dequeue(self, timeout=None):
-        if self.failed.is_set() or self.closed.is_set():
+        if self.closed.is_set():
+            raise BLETLSRelayError("relay unavailable")
+        # The loopback peer may close immediately after its final TLS flight.
+        # Deliver frames already received before surfacing that socket close;
+        # the phone's TLS and recovery parser still validate the full response.
+        try:
+            return self.inbound.get_nowait()
+        except Empty:
+            pass
+        if self.failed.is_set():
             raise BLETLSRelayError("relay unavailable")
         if timeout is None:
-            try:
-                return self.inbound.get_nowait()
-            except Empty:
-                if self.peer_eof.is_set():
-                    raise BLETLSRelayError("relay unavailable")
-                raise _BLETLSRelayPending("relay response unavailable")
+            raise _BLETLSRelayPending("relay response unavailable")
         if not isinstance(timeout, (int, float)) or timeout <= 0:
             raise _BLETLSRelayPending("relay response unavailable")
         deadline = time.monotonic() + float(timeout)
         while True:
-            if self.failed.is_set() or self.closed.is_set():
+            if self.closed.is_set():
+                raise BLETLSRelayError("relay unavailable")
+            try:
+                return self.inbound.get_nowait()
+            except Empty:
+                pass
+            if self.failed.is_set():
                 raise BLETLSRelayError("relay unavailable")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -674,19 +744,20 @@ class _BLETLSRelaySession(object):
             try:
                 return self.inbound.get(timeout=min(remaining, 0.1))
             except Empty:
-                if self.peer_eof.is_set():
-                    raise BLETLSRelayError("relay unavailable")
                 continue
 
     def _run(self):
+        read_limit = MAX_PACKED_TLS_RELAY_FRAME_BYTES if self.packed_reads else MAX_TLS_RELAY_FRAME_BYTES
         try:
             self.relay.open()
-            _ble_log("authorization TLS relay loopback upgraded")
+            _ble_log("authorization TLS relay loopback upgraded read_limit=%d" % read_limit)
+            last_send_at = None
             while not self.closed.is_set():
                 try:
                     while True:
                         value = self.outbound.get_nowait()
                         self.relay.send(value)
+                        last_send_at = time.monotonic()
                         self.socket_send_count += 1
                         if self.socket_send_count <= 40:
                             _ble_log("authorization TLS relay socket tx count=%d bytes=%d" %
@@ -694,7 +765,9 @@ class _BLETLSRelaySession(object):
                 except Empty:
                     pass
                 value = self.relay.receive(
-                    MAX_TLS_RELAY_FRAME_BYTES, timeout=0.1, timeout_is_empty=True)
+                    read_limit,
+                    timeout=self._receive_poll_timeout(last_send_at, time.monotonic()),
+                    timeout_is_empty=True)
                 if value is not None:
                     self.socket_receive_count += 1
                     if self.socket_receive_count <= 40:
@@ -715,14 +788,6 @@ class _BLETLSRelaySession(object):
                             continue
         except Exception as exc:
             if not self.closed.is_set():
-                if isinstance(exc, BLETLSRelayError) and str(exc) == "relay closed":
-                    # A recovery peer intentionally closes after its final TLS
-                    # response. Socket EOF must not discard ciphertext already
-                    # queued for slower ATT readers. Authentication remains the
-                    # phone TLS/evidence owner's responsibility.
-                    self.peer_eof.set()
-                    _ble_log("authorization TLS relay socket EOF queued=%d" % self.inbound.qsize())
-                    return
                 # Fixed categories only: exception text from socket/TLS code
                 # may contain endpoints or other private values.
                 categories = {
@@ -740,6 +805,16 @@ class _BLETLSRelaySession(object):
         finally:
             self.relay.close()
             self.stopped.set()
+
+    @staticmethod
+    def _receive_poll_timeout(last_send_at, now):
+        # One worker handles both directions. During fragmented phone TLS
+        # flights, a long socket wait delays forwarding the next ATT write.
+        # Poll briefly for one second after a send, then back off when idle.
+        # Queue bounds, TLS deadlines and disconnect handling are unchanged.
+        if last_send_at is not None and 0 <= now - last_send_at < 1.0:
+            return 0.01
+        return 0.1
 
     def close(self):
         self.closed.set()
@@ -769,6 +844,7 @@ class RigBridge(object):
         self.http_endpoint = _advertised_http_endpoint(config)
         self.started_at = _utc_now()
         self.last_rig_info_read_at = None
+        self.rig_info_read_trace = []
         self.last_status_read_at = None
         self.last_pumphistory_read_at = None
         self.last_device_status_read_at = None
@@ -921,11 +997,14 @@ class RigBridge(object):
             if handoff is not None and handoff["origin_connection_id"] == connection_id:
                 self._authorization_ack_handoff = None
 
-    def clear_connection_state(self, connection_id):
+    def clear_connection_state(self, connection_id, expected_relay=None):
         with self._connection_state_lock:
+            if (expected_relay is not None and
+                    self._tls_relays_by_connection.get(connection_id) is not expected_relay):
+                return
             relay = self._tls_relays_by_connection.pop(connection_id, None)
             self._recovery_preludes_by_connection.pop(connection_id, None)
-        self._invalidate_connection_generation(connection_id)
+            self._invalidate_connection_generation(connection_id)
         self.assembler.clear_connection(connection_id)
         self.authorization_sessions.invalidate_connection(connection_id)
         self.authorization_challenges.remove(connection_id)
@@ -933,16 +1012,41 @@ class RigBridge(object):
         if relay is not None:
             relay.close()
 
-    def _tls_relay(self, connection_id, create=False):
+    def _tls_relay(self, connection_id, create=False, initiating_schema=None, payload_length=0,
+                   binding=None, scoped_data=False):
         if not self._tls_relay_enabled or not connection_id:
             raise BleProtocolError("BLE TLS relay unavailable")
         with self._connection_state_lock:
             relay = self._tls_relays_by_connection.get(connection_id)
             generation = self._connection_generation(connection_id)
+            if binding is not None:
+                pending = self._recovery_preludes_by_connection.get(connection_id)
+                if pending is not None:
+                    if pending[1] == generation and self.monotonic() < pending[2]:
+                        raise BleProtocolError("BLE TLS recovery carrier is reserved")
+                    self._recovery_preludes_by_connection.pop(connection_id, None)
+                if relay is not None:
+                    if relay.binding == binding:
+                        raise BleProtocolError("BLE TLS relay binding already selected")
+                    # BlueZ identifies the peer by its stable device object. A
+                    # rapid reconnect can arrive without a disconnect signal.
+                    self._tls_relays_by_connection.pop(connection_id)
+                    relay.close()
+                    relay = None
+            if scoped_data and (relay is None or relay.binding is None or relay.binding_ready_pending):
+                raise BleProtocolError("BLE TLS relay binding unavailable")
             if relay is not None or not create:
                 if relay is None:
                     raise BleProtocolError("BLE TLS relay unavailable")
+                if initiating_schema is not None:
+                    raise BleProtocolError("BLE TLS relay mode already selected")
+                if create and (relay.binding is not None) != scoped_data:
+                    raise BleProtocolError("BLE TLS relay framing mode mismatch")
+                if payload_length > relay.write_limit:
+                    raise BleProtocolError("TLS relay frame is invalid")
                 return relay
+            if initiating_schema != PACKED_TLS_RELAY_IO_SCHEMA and payload_length > MAX_TLS_RELAY_FRAME_BYTES:
+                raise BleProtocolError("TLS relay frame is invalid")
             if len(self._tls_relays_by_connection) >= self._maximum_tls_relays:
                 raise BleProtocolError("BLE TLS relay busy")
             try:
@@ -961,33 +1065,65 @@ class RigBridge(object):
                         origin, timeout=timeout, recovery_prelude=prelude)
             except Exception:
                 raise BleProtocolError("BLE TLS relay unavailable")
-            relay = _BLETLSRelaySession(transport, generation)
+            relay = _BLETLSRelaySession(transport, generation, initiating_schema=initiating_schema,
+                                        binding=binding)
             self._tls_relays_by_connection[connection_id] = relay
+            _ble_log("authorization TLS relay selected write_limit=%d" % relay.write_limit)
             relay.start()
             return relay
 
     def submit_tls_relay_frame(self, raw_bytes, connection_id):
-        payload = decode_tls_relay_frame(raw_bytes)
-        relay = self._tls_relay(connection_id, create=True)
+        payload, schema = decode_tls_relay_request(raw_bytes)
+        if schema in SCOPED_TLS_RELAY_START_SCHEMAS:
+            packed = PACKED_TLS_RELAY_IO_SCHEMA if schema == SCOPED_TLS_RELAY_START_SCHEMA else None
+            self._tls_relay(connection_id, create=True, initiating_schema=packed, binding=payload)
+            return
+        scoped_data = schema == SCOPED_TLS_RELAY_FRAME_SCHEMA
+        relay = self._tls_relay(connection_id, create=True, initiating_schema=None if scoped_data else schema,
+                                payload_length=len(payload), scoped_data=scoped_data)
         try:
             relay.enqueue(payload)
         except BLETLSRelayError:
-            self.clear_connection_state(connection_id)
+            self.clear_connection_state(connection_id, expected_relay=relay)
             raise BleProtocolError("BLE TLS relay unavailable")
+
+    def _tls_relay_read_binding(self, connection_id, relay):
+        with self._connection_state_lock:
+            if self._tls_relays_by_connection.get(connection_id) is not relay:
+                raise BleProtocolError("BLE TLS relay was replaced")
+            if relay.binding_ready_pending:
+                relay.binding_ready_pending = False
+                return encode_tls_relay_frame(relay.binding, schema=SCOPED_TLS_RELAY_READY_SCHEMA)
+            return None
+
+    def _encode_tls_relay_output(self, connection_id, relay, payload):
+        with self._connection_state_lock:
+            if self._tls_relays_by_connection.get(connection_id) is not relay:
+                raise BleProtocolError("BLE TLS relay was replaced")
+            if relay.binding is not None:
+                return encode_tls_relay_frame(payload, packed_reads=relay.packed_reads,
+                                              schema=SCOPED_TLS_RELAY_FRAME_SCHEMA)
+            return encode_tls_relay_frame(payload, packed_reads=relay.packed_reads)
 
     def read_tls_relay_frame(self, connection_id):
         relay = self._tls_relay(connection_id)
+        ready = self._tls_relay_read_binding(connection_id, relay)
+        if ready is not None:
+            return ready
         try:
-            return encode_tls_relay_frame(relay.dequeue())
+            return self._encode_tls_relay_output(connection_id, relay, relay.dequeue())
         except _BLETLSRelayPending:
             raise BleProtocolError("BLE TLS relay response unavailable")
         except BLETLSRelayError:
-            self.clear_connection_state(connection_id)
+            self.clear_connection_state(connection_id, expected_relay=relay)
             raise BleProtocolError("BLE TLS relay unavailable")
 
     def read_tls_relay_frame_wait(self, connection_id, timeout=7.0):
         """Wait for socket output, or return a transport ACK while pending."""
         relay = self._tls_relay(connection_id)
+        ready = self._tls_relay_read_binding(connection_id, relay)
+        if ready is not None:
+            return ready
         try:
             # The phone sends TLS records as several 48-byte ATT writes.  A
             # strict write-then-read exchange would deadlock on every record:
@@ -1001,11 +1137,11 @@ class RigBridge(object):
             # Once the record is complete the phone's transport polls until
             # the queued response is drained.
             wait = min(float(timeout), 0.1)
-            return encode_tls_relay_frame(relay.dequeue(timeout=wait))
+            return self._encode_tls_relay_output(connection_id, relay, relay.dequeue(timeout=wait))
         except _BLETLSRelayPending:
-            return encode_tls_relay_frame(b"")
+            return self._encode_tls_relay_output(connection_id, relay, b"")
         except BLETLSRelayError:
-            self.clear_connection_state(connection_id)
+            self.clear_connection_state(connection_id, expected_relay=relay)
             raise BleProtocolError("BLE TLS relay unavailable")
 
     def handle_device_properties_changed(self, interface, changed, connection_id):
@@ -1036,9 +1172,12 @@ class RigBridge(object):
     def prepare_authorization_ack_read(self, connection_id):
         """Bridge the legacy BlueZ write/read Device1 path split once.
 
-        The response is an already signed AUTH_ACK bound to the original
-        phone's fresh challenges and session.  Giving it to a different
-        ReadValue path cannot authorize that reader or expose a signing key.
+        The response is a signed AUTH_ACK or an untrusted enrollment hint.
+        Enrollment results are request-correlated transport replies, never
+        admission proof; independent Nightscout readback remains required.
+        Giving either to a different ReadValue path cannot authorize that
+        reader or expose a signing key. Recovery readiness is excluded because
+        it primes a same-connection TLS stream.
         It is nevertheless one-shot, short-lived, and cleared on the writer's
         disconnect so a nearby reader can at most cause a retry, never gain an
         authorization capability.  Signed event ACKs never use this path.
@@ -1060,9 +1199,13 @@ class RigBridge(object):
                 self._authorization_ack_handoff = None
                 return False
             existing = self._acks_by_connection.get(connection_id)
+            # An old untrusted carrier hint must not pin this stable read path.
+            # Callers still require exact request correlation and NS proof.
+            # Signed ACKs, clinical ACKs and same-connection recovery stay protected.
             if existing is not None and not (
-                existing.get("schema") == "openaps.local.event_ack.v1" and
-                existing.get("ack_status") == "idle"
+                (existing.get("schema") == "openaps.local.event_ack.v1" and
+                 existing.get("ack_status") == "idle") or
+                existing.get("schema") == BLE_ENROLLMENT_RESULT_SCHEMA
             ):
                 return False
             # A read path can still hold chunks from an old legacy ACK.  Clear
@@ -1120,7 +1263,16 @@ class RigBridge(object):
             ],
         }
         if self._tls_relay_enabled:
+            if BLE_COMPACT_RECOVERY_AVAILABLE:
+                payload["capabilities"].append(BLE_COMPACT_RECOVERY_CAPABILITY)
             payload["capabilities"].append("authorization_tls_relay_v1")
+            payload["capabilities"].append("authorization_tls_relay_scoped_48_v1")
+            payload["capabilities"].append("authorization_tls_relay_scoped_io_v1")
+            payload["capabilities"].append("authorization_tls_relay_packed_io_v1")
+            payload["capabilities"].append("authorization_tls_relay_packed_reads_v1")
+        if self.config.get("ble_background_wake_enabled") is True:
+            payload["capabilities"].append(BLE_BACKGROUND_WAKE_CAPABILITY)
+            payload["capabilities"].append("maintenance_deflate_raw_v1")
         # This is a legacy BLE read path. Never take the cross-process trust
         # store flock here; background reconciliation owns cache refreshes.
         carrier_ready = bool(
@@ -1363,7 +1515,7 @@ class RigBridge(object):
             while len(self._acks_by_connection) > self._maximum_connection_states:
                 self._acks_by_connection.popitem(last=False)
             self.last_ack = ack
-            if schema == AUTH_ACK_SCHEMA:
+            if schema in (AUTH_ACK_SCHEMA, BLE_ENROLLMENT_RESULT_SCHEMA):
                 self._authorization_ack_handoff = {
                     "ack": ack,
                     "origin_connection_id": connection_id,
@@ -1527,6 +1679,13 @@ class RigBridge(object):
         if event.get("schema") == BLE_ENROLLMENT_CARRIER_SCHEMA:
             return True, lambda: self._submit_enrollment_carrier(
                 event, len(complete), decoded.get("total"))
+        if set(event) == {"v", "r", "p"}:
+            if (type(event["v"]) is not int or event["v"] != 1 or
+                    event["r"] != decoded.get("message_id")):
+                raise BleProtocolError("invalid compact BLE recovery carrier")
+            prelude = _decode_compact_recovery_prelude(event["p"], self.authorization.credential_id)
+            event = {"schema": BLE_RECOVERY_CARRIER_SCHEMA, "request_id": event["r"],
+                     "prelude": base64.b64encode(prelude).decode("ascii")}
         if event.get("schema") == BLE_RECOVERY_CARRIER_SCHEMA:
             generation = self._connection_generation(connection_id)
             return True, lambda: self._submit_recovery_carrier(
@@ -1599,6 +1758,14 @@ class RigInfoCharacteristic(Characteristic):
         super(RigInfoCharacteristic, self).__init__(bus, service.bus_name, index, BLE_INFO_CHAR_UUID, service, ["read"])
         self.bridge = bridge
 
+    def _record_read_progress(self, completed_chunks, expected_chunks):
+        # Only timestamps and counts; never device paths, payloads or keys.
+        trace = getattr(self.bridge, "rig_info_read_trace", [])
+        trace.append({"at_ms": int(time.time() * 1000),
+                      "completed_chunks": completed_chunks,
+                      "expected_chunks": expected_chunks})
+        self.bridge.rig_info_read_trace = trace[-64:]
+
     def _read_value(self, options):
         self.bridge.last_rig_info_read_at = _utc_now()
         connection_id = str(options.get("device", "")) if options else ""
@@ -1613,6 +1780,53 @@ class RigInfoCharacteristic(Characteristic):
             flush=True,
         )
         return _bytes_to_dbus_array(_json_bytes(self.bridge.rig_info_payload(connection_id)))
+
+
+class RecoveryInfoCharacteristic(Characteristic):
+    def __init__(self, bus, index, service, bridge):
+        super(RecoveryInfoCharacteristic, self).__init__(
+            bus, service.bus_name, index, "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d000c", service, ["read"]
+        )
+        self.bridge = bridge
+
+    def _read_value(self, options):
+        bridge = self.bridge
+        connection_id = str(options.get("device", "")) if options else ""
+        if not connection_id or not bridge._tls_relay_enabled:
+            return _bytes_to_dbus_array(_json_bytes(None))
+
+        # Reuse the full characteristic's cached readiness, generation reset,
+        # and actual relay capabilities. Only the compact record goes over BLE.
+        info = bridge.rig_info_payload(connection_id)
+        rig_id = info.get("rig_id")
+        patient_id = info.get("patient_id")
+        credential_id = info.get("authorization_credential_id")
+        if (not isinstance(rig_id, str) or not rig_id or
+                not isinstance(patient_id, str) or not patient_id or
+                not isinstance(credential_id, str) or len(credential_id) != 64 or
+                any(digit not in "0123456789abcdef" for digit in credential_id)):
+            return _bytes_to_dbus_array(_json_bytes(None))
+
+        capabilities = info["capabilities"]
+        mode = 0
+        if "authorization_tls_relay_packed_io_v1" in capabilities:
+            mode = 2
+        elif "authorization_tls_relay_packed_reads_v1" in capabilities:
+            mode = 1
+        scoped = 0
+        if "authorization_tls_relay_scoped_io_v1" in capabilities:
+            scoped |= 1
+        if "authorization_tls_relay_scoped_48_v1" in capabilities:
+            scoped |= 2
+        payload = _json_bytes({
+            "v": 1, "r": rig_id, "p": patient_id, "c": credential_id,
+            "m": mode, "s": scoped, "w": BLE_BACKGROUND_WAKE_CAPABILITY in capabilities,
+            "k": BLE_COMPACT_RECOVERY_CAPABILITY in capabilities,
+        })
+        if len(payload) > 384:
+            return _bytes_to_dbus_array(_json_bytes(None))
+        bridge.last_rig_info_read_at = _utc_now()
+        return _bytes_to_dbus_array(payload)
 
 
 class StatusCharacteristic(Characteristic):
@@ -1730,6 +1944,8 @@ class AckCharacteristic(Characteristic):
                      (AUTH_ACK_SCHEMA, BLE_ENROLLMENT_RESULT_SCHEMA,
                       BLE_RECOVERY_READY_SCHEMA)
                      else "event_ack")
+        _ble_log("ack read kind=%s idle=%s" % (
+            operation, ack.get("ack_status") == "idle"))
         self.bridge.require_legacy_ble(operation)
         return _bytes_to_dbus_array(_json_bytes(ack))
 
@@ -1834,6 +2050,35 @@ class TLSRelayTXCharacteristic(Characteristic):
         worker.start()
 
 
+class BackgroundWakeCharacteristic(Characteristic):
+    def __init__(self, bus, index, service, config):
+        super(BackgroundWakeCharacteristic, self).__init__(
+            bus, service.bus_name, index, BLE_BACKGROUND_WAKE_CHAR_UUID,
+            service, ["notify"])
+        self.ticker = BackgroundWakeTicker(
+            wake_interval(config), GLib.timeout_add_seconds, GLib.source_remove,
+            self._set_value)
+
+    @dbus.service.method(GATT_CHRC_IFACE, in_signature="", out_signature="")
+    def StartNotify(self):
+        self.notifying = True
+        try:
+            if not self.ticker.start():
+                self.notifying = False
+        except Exception:
+            self.notifying = False
+            raise
+
+    @dbus.service.method(GATT_CHRC_IFACE, in_signature="", out_signature="")
+    def StopNotify(self):
+        self.ticker.stop()
+        self.notifying = False
+
+    def close(self):
+        self.ticker.close()
+        self.notifying = False
+
+
 class LocalBleApplication(object):
     def __init__(self, bus, config, secure_mode_policy_provider=None):
         self.bus = bus
@@ -1857,6 +2102,10 @@ class LocalBleApplication(object):
         if config.get("ble_authorization_tls_relay_enabled") is True:
             self.tls_rx = TLSRelayRXCharacteristic(bus, 7, service, self.bridge)
             self.tls_tx = TLSRelayTXCharacteristic(bus, 8, service, self.bridge)
+            RecoveryInfoCharacteristic(bus, 10, service, self.bridge)
+        self.background_wake = None
+        if config.get("ble_background_wake_enabled") is True:
+            self.background_wake = BackgroundWakeCharacteristic(bus, 9, service, config)
         self.app = Application(bus, self.bus_name, [service])
         self.advertisement = Advertisement(bus, self.bus_name, 0, config)
         self.legacy_advertisement = LegacyBtMgmtAdvertisement(config)
@@ -1943,6 +2192,7 @@ class LocalBleApplication(object):
         bridge = self.bridge
         return {
             "process": "openaps-locald-ble",
+            "pid": os.getpid(),
             "started_at": self.started_at,
             "registered_at": self.registered_at,
             "bluez_owner": bluez_owner,
@@ -1956,6 +2206,7 @@ class LocalBleApplication(object):
             "advertisement_backend": self.advertisement_backend or "external",
             "advertise_enabled": bool(self.config.get("advertise_enabled")),
             "last_rig_info_read_at": bridge.last_rig_info_read_at,
+            "rig_info_read_trace": list(getattr(bridge, "rig_info_read_trace", [])),
             "last_status_read_at": bridge.last_status_read_at,
             "last_pumphistory_read_at": bridge.last_pumphistory_read_at,
             "last_device_status_read_at": bridge.last_device_status_read_at,
@@ -2093,6 +2344,8 @@ def serve_ble(config):
         )
         loop_thread.join()
     finally:
+        if app.background_wake is not None:
+            app.background_wake.close()
         if secure_mode_owner is not None:
             secure_mode_owner.close()
         try:

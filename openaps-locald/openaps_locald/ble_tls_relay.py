@@ -10,6 +10,7 @@ import ipaddress
 import json
 import socket
 import time
+from .recovery_http_prelude import SCHEMA as RECOVERY_PRELUDE_SCHEMA
 try:
     from urllib.parse import urlsplit
 except ImportError:
@@ -94,7 +95,7 @@ class BLETLSRelay(object):
             except (UnicodeDecodeError, ValueError):
                 raise BLETLSRelayError("invalid recovery prelude")
             if (not isinstance(fields, dict) or
-                    fields.get("schema") != "openaps.http-recovery-prelude.v1" or
+                    fields.get("schema") != RECOVERY_PRELUDE_SCHEMA or
                     fields.get("method") != "GET" or
                     fields.get("path") != "/v3/recovery"):
                 raise BLETLSRelayError("invalid recovery prelude")

@@ -25,8 +25,18 @@ BLE_DEVICE_STATUS_CHAR_UUID = "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d0007"
 BLE_BG_READINGS_CHAR_UUID = "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d0008"
 BLE_TLS_RX_CHAR_UUID = "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d0009"
 BLE_TLS_TX_CHAR_UUID = "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d000a"
+BLE_BACKGROUND_WAKE_CHAR_UUID = "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d000b"
+BLE_BACKGROUND_WAKE_CAPABILITY = "background_wake_v1"
 TLS_RELAY_FRAME_SCHEMA = "openaps.ble.tls-frame.v1"
 MAX_TLS_RELAY_FRAME_BYTES = 48
+MAX_PACKED_TLS_RELAY_FRAME_BYTES = 96
+PACKED_TLS_RELAY_READS_SCHEMA = "openaps.ble.tls-frame.v2"
+PACKED_TLS_RELAY_IO_SCHEMA = "openaps.ble.tls-frame.v3"
+SCOPED_TLS_RELAY_START_SCHEMA = "openaps.ble.tls-start.v1"
+SCOPED_TLS_RELAY_START_48_SCHEMA = "openaps.ble.tls-start.v2"
+SCOPED_TLS_RELAY_START_SCHEMAS = (SCOPED_TLS_RELAY_START_SCHEMA, SCOPED_TLS_RELAY_START_48_SCHEMA)
+SCOPED_TLS_RELAY_READY_SCHEMA = "openaps.ble.tls-ready.v1"
+SCOPED_TLS_RELAY_FRAME_SCHEMA = "openaps.ble.tls-frame.v4"
 BLE_CHARACTERISTIC_UUIDS = [
     BLE_INFO_CHAR_UUID,
     BLE_STATUS_CHAR_UUID,
@@ -47,24 +57,40 @@ class BleProtocolError(Exception):
     pass
 
 
-def encode_tls_relay_frame(payload):
+def encode_tls_relay_frame(payload, packed_reads=False, schema=TLS_RELAY_FRAME_SCHEMA):
     # Empty payloads are transport acknowledgements emitted only by the rig
     # while a request/response ATT exchange is waiting for socket output.
-    if not isinstance(payload, bytes) or len(payload) > MAX_TLS_RELAY_FRAME_BYTES:
+    limit = MAX_PACKED_TLS_RELAY_FRAME_BYTES if packed_reads else MAX_TLS_RELAY_FRAME_BYTES
+    if not isinstance(payload, bytes) or len(payload) > limit:
         raise BleProtocolError("TLS relay frame is invalid")
     return _json_dumps({
         "payload": base64.b64encode(payload).decode("ascii"),
-        "schema": TLS_RELAY_FRAME_SCHEMA,
+        "schema": schema,
     })
 
 
 def decode_tls_relay_frame(raw_bytes):
+    return _decode_tls_relay_frame(raw_bytes, allow_packed_start=False)[0]
+
+
+def decode_tls_relay_request(raw_bytes):
+    return _decode_tls_relay_frame(raw_bytes, allow_packed_start=True)
+
+
+def _decode_tls_relay_frame(raw_bytes, allow_packed_start):
     if not isinstance(raw_bytes, (bytes, str)) or len(raw_bytes) > 184:
         raise BleProtocolError("TLS relay frame is invalid")
     payload = _json_loads(raw_bytes)
     if (not isinstance(payload, dict) or set(payload) != set(("payload", "schema")) or
-            payload.get("schema") != TLS_RELAY_FRAME_SCHEMA or
             not isinstance(payload.get("payload"), str)):
+        raise BleProtocolError("TLS relay frame is invalid")
+    schema = payload.get("schema")
+    initiating_schema = None
+    if allow_packed_start and schema in (
+            PACKED_TLS_RELAY_READS_SCHEMA, PACKED_TLS_RELAY_IO_SCHEMA,
+            SCOPED_TLS_RELAY_FRAME_SCHEMA) + SCOPED_TLS_RELAY_START_SCHEMAS:
+        initiating_schema = schema
+    elif schema != TLS_RELAY_FRAME_SCHEMA:
         raise BleProtocolError("TLS relay frame is invalid")
     try:
         decoded = base64.b64decode(payload["payload"].encode("ascii"), validate=True)
@@ -73,9 +99,14 @@ def decode_tls_relay_frame(raw_bytes):
     # Empty phone-originated frames are transport polls.  They are sent only
     # by the relay channel to keep draining queued rig output; the socket
     # worker treats them as a no-op.  Rig TX ACKs use the same empty payload.
-    if len(decoded) > MAX_TLS_RELAY_FRAME_BYTES:
+    # The bridge enforces the negotiated connection limit before enqueueing.
+    limit = MAX_PACKED_TLS_RELAY_FRAME_BYTES if allow_packed_start else MAX_TLS_RELAY_FRAME_BYTES
+    if len(decoded) > limit:
         raise BleProtocolError("TLS relay frame is invalid")
-    return decoded
+    if initiating_schema in SCOPED_TLS_RELAY_START_SCHEMAS and (
+            len(decoded) != 16 or base64.b64encode(decoded).decode("ascii") != payload["payload"]):
+        raise BleProtocolError("TLS relay binding is invalid")
+    return decoded, initiating_schema
 
 
 def _ensure_bytes(value, encoding="utf-8"):

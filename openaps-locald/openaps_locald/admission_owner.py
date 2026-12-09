@@ -340,6 +340,29 @@ class AdmissionOwner:
         finally:
             self._operation.release()
 
+    def publish_cold_witness(self, attempt, witness, engine):
+        # A signed archive pins the identity, but never supplies a contact
+        # clock or restores a live admission on its own.
+        with self._guard(self._context):
+            self._require_attempt(attempt)
+            engine.require_completed_witness(witness, self._recovery_admission(attempt))
+            archived = attempt._handle._audit
+            data = self._committed_storage.load()
+            current = committed_admission.CommittedArchive(data).record(self._context, self._identity)
+            if current is None or current.encoded != archived.encoded:
+                raise ChallengeError("recovery base replaced")
+            engine.require_completed_witness(witness, self._recovery_admission(attempt))
+            state = Continuity(clock=self._clock)
+            trust = str(uuid.uuid4())
+            continuity = _ContextContinuity(state, self._binding("admission", trust),
+                self._live_context, self._context, self._policy)
+            self._policy.register(continuity)
+            self._entry = (archived.candidate, continuity)
+            self._active_trust, self._excluded_connection = trust, attempt.connection
+            self._attempt = self._recovery_handle = None
+            self._recovery_generation = object()
+            attempt.exchange.cancel()
+
     def validate_enrollment_context(self, client, authority, local_credential_id, peer_credential_id,
                                     require_unadmitted=False):
         """Verify the exact live owner before proof I/O; returns no admission."""

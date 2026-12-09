@@ -3,10 +3,8 @@ from __future__ import print_function
 import hashlib
 import base64
 import json
-import os
 import sys
 import threading
-import traceback
 import socket
 import time
 import math
@@ -23,6 +21,7 @@ except ImportError:
 
 from .db import EventDB
 from .clinical_dispatch import ClinicalEventDispatcher, ClinicalReadDispatcher
+from .bg_readings import read_bg_readings_payload
 from .device_status import read_device_status_payload
 from .config import accepted_patient_ids
 from .authorization_runtime import AuthorizationRuntime
@@ -105,6 +104,9 @@ _TLS_CHALLENGE_REASONS = frozenset((
     "registry peer not admitted", "registry invalidated",
     "settings epoch changed", "key epoch changed",
     "registry peer key changed", "policy generation changed",
+    "admission unavailable", "admission owner invalidated",
+    "admission context changed", "reviewed policy unavailable",
+    "reviewed policy changed", "recovery connection cannot become normal",
 ))
 
 
@@ -304,6 +306,7 @@ def make_handler(config, authorization_runtime=None, tls_stream_factory=None, en
     read_dispatcher = ClinicalReadDispatcher(config, db, {
         "status": lambda *args: status(*args),
         "device_status": lambda *args: read_device_status_payload(*args),
+        "bg_readings": lambda *args: read_bg_readings_payload(*args),
         "materialization": lambda *args: read_materialization_state(*args),
         "pump_history": lambda *args, **kwargs: read_pumphistory_payload(*args, **kwargs),
         "metadata": lambda: _authorization_metadata(authorization_runtime),
@@ -506,23 +509,13 @@ def make_handler(config, authorization_runtime=None, tls_stream_factory=None, en
                 self.end_headers()
                 self.wfile.flush()
                 adapter_owned = True
-                outcome = serve_recovery_socket(self.connection, stream)
-                terminal = outcome if outcome in ("eof", "cancelled") else (
-                    "completed" if outcome is not None else "none")
-                engine = getattr(stream, "engine", None)
-                _api_log("authorization recovery terminal outcome=%s ready=%s responded=%s close_required=%s" % (
-                    terminal, bool(getattr(engine, "ready", False)),
-                    bool(getattr(engine, "responded", False)),
-                    bool(getattr(stream, "close_required", False))))
+                serve_recovery_socket(self.connection, stream)
             except Exception as exc:
-                frames = traceback.extract_tb(sys.exc_info()[2])
-                last = frames[-1] if frames else None
-                site = "%s:%d" % (os.path.basename(last.filename), last.lineno) if last else "unknown"
-                engine = getattr(stream, "engine", None)
-                _api_log("authorization recovery failed category=%s site=%s ready=%s responded=%s close_required=%s" % (
-                    type(exc).__name__, site, bool(getattr(engine, "ready", False)),
-                    bool(getattr(engine, "responded", False)),
-                    bool(getattr(stream, "close_required", False))))
+                category = ("challenge" if isinstance(exc, ChallengeError) else
+                            "tls" if isinstance(exc, TLSError) else "other")
+                _api_log("recovery TLS upgrade failed category=%s stage=%s reason=%s" %
+                         (category, "after_upgrade" if upgraded else "before_upgrade",
+                          _tls_error_reason(exc)))
                 if not upgraded:
                     self._send_json(503, {"error": "authorization_unavailable"})
             finally:

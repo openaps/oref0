@@ -21,6 +21,7 @@ from .authorization_protocol import registry_identifier
 from .device_identity import credential_id_for_public_key, validate_public_key_der
 from .reviewed_ingress_policy import _Lease
 from .reverse_enrollment import ReverseEnrollmentWorkflow
+from .recovery_tls import ColdRecoveryWitness
 from .write_challenge import ChallengeError
 
 RegistryScope = namedtuple("RegistryScope", "authority local_credential_id settings_epoch "
@@ -222,6 +223,37 @@ class AdmissionRegistry:
                 raise ChallengeError("recovery witness key changed")
             return (lambda: owner.snapshot(connection)), snapshot["continuity"]
 
+    def witness_session(self, peer, key):
+        with self._guard(persisted=True):
+            if peer in self.active:
+                return self.recovery_witness(peer, key)
+            owner, handle = self.recovery_required(peer, key)
+        try:
+            attempt = owner.begin_recovery(handle, str(uuid.uuid4()))
+            if attempt.admission()["peer"]["public_key_der"] != key:
+                raise ChallengeError("archived recovery key changed")
+
+            def promote(witness, engine):
+                with self._guard(persisted=True):
+                    entry = self.recovering.get(peer)
+                    if entry != (key, owner):
+                        raise ChallengeError("registry recovery owner changed")
+                    owner.publish_cold_witness(attempt, witness, engine)
+                    self._write_active_marker(peer, key)
+                    self.active[peer] = (key, owner)
+                    del self.recovering[peer]
+
+            witness = ColdRecoveryWitness(promote,
+                lambda: self.cancel_recovery_owner(peer, owner))
+            return attempt.admission, witness
+        except Exception:
+            self.cancel_recovery_owner(peer, owner)
+            raise
+
+    def has_live_peers(self):
+        with self.lock:
+            return self.valid and bool(self.active)
+
     def provider(self, peer_credential_id, connection):
         # Capture this registry and exact peer/connection, never a shadow record.
         self.snapshot(peer_credential_id, connection)
@@ -281,7 +313,7 @@ class AdmissionRegistry:
         """
         try:
             self.last_recent_commit_failure = None
-            marker, archive_data = self._read_active_marker_and_archive()
+            marker, archive_data = self._read_active_marker_and_archive(peer_credential_id)
             if marker is None:
                 self.last_recent_commit_failure = "marker_missing_or_unsafe"
                 return None
@@ -329,8 +361,10 @@ class AdmissionRegistry:
             # the legacy service if a marker/archive is stale or malformed.
             return None
 
-    def _active_marker_path(self):
-        return os.path.join(self.committed_storage._directory, _ACTIVE_MARKER_NAME)
+    @staticmethod
+    def _peer_marker_name(peer_credential_id):
+        digest = hashlib.sha256(peer_credential_id.encode("utf-8")).hexdigest()
+        return "active-peer-" + digest + ".v1.json"
 
     def _write_active_marker(self, peer_credential_id, key):
         if (not isinstance(peer_credential_id, str) or
@@ -363,7 +397,8 @@ class AdmissionRegistry:
                 os.fsync(fd)
                 os.close(fd)
                 fd = None
-                os.replace(temporary, _ACTIVE_MARKER_NAME, src_dir_fd=root, dst_dir_fd=root)
+                os.replace(temporary, self._peer_marker_name(peer_credential_id),
+                           src_dir_fd=root, dst_dir_fd=root)
                 created = False
                 os.fsync(root)
             finally:
@@ -375,13 +410,18 @@ class AdmissionRegistry:
                     except FileNotFoundError:
                         pass
 
-    def _read_active_marker_and_archive(self):
+    def _read_active_marker_and_archive(self, peer_credential_id):
+        marker_name = self._peer_marker_name(peer_credential_id)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with self.committed_storage._transaction() as root:
             try:
-                fd = os.open(_ACTIVE_MARKER_NAME, os.O_RDONLY | os.O_NOFOLLOW |
-                             os.O_NONBLOCK, dir_fd=root)
+                fd = os.open(marker_name, flags, dir_fd=root)
             except FileNotFoundError:
-                return None, self.committed_storage._load(root)
+                # An upgrade can still use the old marker for its exact peer.
+                try:
+                    fd = os.open(_ACTIVE_MARKER_NAME, flags, dir_fd=root)
+                except FileNotFoundError:
+                    return None, self.committed_storage._load(root)
             try:
                 info = os.fstat(fd)
                 if (info.st_uid != os.geteuid() or info.st_mode & 0o077 or

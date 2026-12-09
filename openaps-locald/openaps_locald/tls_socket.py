@@ -119,11 +119,18 @@ def serve_recovery_socket(connection, stream, cancelled=None, poll=select.select
         primary = exc
     finally:
         pending = b""
+        transport_closed = False
         try:
             connection.close()
+            transport_closed = True
         finally:
             try:
-                revision = stream.transport_terminated()
+                try:
+                    if (transport_closed and result == "complete" and
+                            hasattr(stream, "commit_completed_witness")):
+                        stream.commit_completed_witness()
+                finally:
+                    revision = stream.transport_terminated()
                 if result == "complete":
                     result = revision
             except Exception as exc:

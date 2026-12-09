@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Attach oref0's successful SMB acknowledgement to a queued status."""
+
+import calendar
+import json
+import math
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+
+
+def epoch(value):
+    if not isinstance(value, str):
+        raise ValueError("missing timestamp")
+    parts = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d\d:?\d\d)",
+        value,
+    )
+    if parts is None:
+        raise ValueError("invalid timestamp")
+    clock, fraction, zone = parts.groups()
+    timestamp = calendar.timegm(time.strptime(clock, "%Y-%m-%dT%H:%M:%S"))
+    if zone != "Z":
+        offset = zone[1:].replace(":", "")
+        hours, minutes = int(offset[:2]), int(offset[2:])
+        if hours > 23 or minutes > 59:
+            raise ValueError("invalid UTC offset")
+        timestamp -= (1 if zone[0] == "+" else -1) * (hours * 3600 + minutes * 60)
+    return timestamp + (float("0." + fraction) if fraction else 0)
+
+
+def read_acknowledgement(path, reported_at):
+    with open(path) as handle:
+        modified_at = os.fstat(handle.fileno()).st_mtime
+        record = json.load(handle)
+    if not isinstance(record, dict) or record.get("received") is not True:
+        return None
+    if record.get("error") is not None or record.get("recieved") is False:
+        return None
+    units = record.get("units")
+    if type(units) not in (int, float) or not math.isfinite(units) or units <= 0:
+        return None
+    # oref0 writes this file only after the bolus command succeeds. Its
+    # modification time dates the acknowledgement, while deliverAt dates the decision.
+    deliver_at = record.get("deliverAt")
+    if not -5 <= modified_at - epoch(deliver_at) <= 90:
+        return None
+    if not -10 <= reported_at - modified_at <= 480:
+        return None
+    return {
+        "units": units,
+        "deliverAt": deliver_at,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(modified_at)),
+        "received": True,
+    }
+
+
+def add_acknowledgement(status_path, acknowledgement_path):
+    with open(status_path) as handle:
+        mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+        status = json.load(handle)
+    if not isinstance(status, dict) or not isinstance(status.get("openaps"), dict):
+        return
+    receipt = read_acknowledgement(acknowledgement_path, epoch(status.get("created_at")))
+    if receipt is None or status["openaps"].get("bolused") == receipt:
+        return
+    status["openaps"]["bolused"] = receipt
+    fd, staged = tempfile.mkstemp(prefix=".smb-status.", dir=os.path.dirname(status_path) or ".")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(status, handle, allow_nan=False, separators=(",", ":"))
+            handle.write("\n")
+            os.fchmod(handle.fileno(), mode)
+        os.replace(staged, status_path)
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("Usage: openaps-smb-status STATUS_FILE OREF0_BOLUSED_FILE")
+    try:
+        add_acknowledgement(sys.argv[1], sys.argv[2])
+    except (OSError, ValueError, OverflowError):
+        # Missing, malformed, or concurrently replaced optional evidence cannot
+        # stop the normal device-status upload.
+        pass

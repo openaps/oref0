@@ -3,15 +3,12 @@ from __future__ import print_function
 import errno
 import json
 import os
-import re
 import shutil
 import signal
 import stat
 import subprocess
 import tempfile
 import time
-
-from .xdripjs import _coerce_int, read_latest_xdripjs_record
 
 
 COLLECTOR = "xdripjs"
@@ -23,10 +20,6 @@ LEGACY_MANAGED_CRON_LINE = "* * * * * cd /root/src/Logger && ps aux | grep -v gr
 MANAGED_CRON_LINE = "* * * * * cd /root/src/Logger && ps -eo state=,args= | grep -v grep | grep -v \"^[[:space:]]*Z\" | grep -q Logger || /usr/local/bin/Logger >> /var/log/openaps/logger-loop.log 2>&1"
 COMMENTED_MANAGED_CRON_LINE = "#" + MANAGED_CRON_LINE
 MANAGED_CRON_LINES = (LEGACY_MANAGED_CRON_LINE, MANAGED_CRON_LINE)
-LOGGER_CRON_RE = re.compile(
-    r"^\* \* \* \* \* cd /root/src/Logger && ps .+ \|\| "
-    r"/usr/local/bin/Logger >> /var/log/openaps/logger-loop\.log 2>&1$"
-)
 STOP_TERM_SECONDS = 5.0
 STOP_KILL_SECONDS = 2.0
 
@@ -81,26 +74,8 @@ def _read_crontab():
     return content.splitlines()
 
 
-def _is_managed_logger_cron_line(line):
-    stripped = line.strip()
-    if stripped.startswith("#"):
-        stripped = stripped[1:].strip()
-    return stripped in MANAGED_CRON_LINES or bool(LOGGER_CRON_RE.match(stripped))
-
-
-def _is_conflicting_config_restore_cron_line(line):
-    return (
-        not line.lstrip().startswith("#")
-        and "No Response" in line
-        and "cp /root/myopenaps/xdripjs-2.json /root/myopenaps/xdripjs.json" in line
-    )
-
-
 def _cron_enabled(config):
-    return any(
-        not line.lstrip().startswith("#") and _is_managed_logger_cron_line(line)
-        for line in _read_crontab()
-    )
+    return any(line in MANAGED_CRON_LINES for line in _read_crontab())
 
 
 def _install_crontab(lines):
@@ -121,11 +96,9 @@ def _install_crontab(lines):
 
 def _set_cron_enabled(config, enabled):
     lines = _read_crontab()
-    updated = [
-        line for line in lines
-        if not _is_managed_logger_cron_line(line)
-        and not (enabled and _is_conflicting_config_restore_cron_line(line))
-    ]
+    managed_lines = set(MANAGED_CRON_LINES)
+    managed_lines.update("#" + line for line in MANAGED_CRON_LINES)
+    updated = [line for line in lines if line not in managed_lines]
     updated.append(MANAGED_CRON_LINE if enabled else COMMENTED_MANAGED_CRON_LINE)
     if updated == lines:
         return False
@@ -183,30 +156,7 @@ def _logger_pids():
 
 
 def _process_count():
-    logger_pids = set(_logger_pids())
-    roots = 0
-    for pid in logger_pids:
-        parent = _read_process_parent(pid)
-        seen = {pid}
-        while parent and parent > 1 and parent not in seen:
-            if parent in logger_pids:
-                break
-            seen.add(parent)
-            parent = _read_process_parent(parent)
-        else:
-            roots += 1
-    return roots
-
-
-def _read_process_parent(pid):
-    try:
-        with open("/proc/%d/status" % pid, "r") as f:
-            for line in f:
-                if line.startswith("PPid:"):
-                    return int(line.split()[1])
-    except (IOError, OSError, ValueError, IndexError):
-        pass
-    return None
+    return len(_logger_pids())
 
 
 def _start_logger():
@@ -271,26 +221,6 @@ def _state(config, payload):
         alternate = None
         config_error = str(exc)
     process_count = _process_count()
-    latest_direct = read_latest_xdripjs_record(config)
-    if latest_direct is not None:
-        record = latest_direct["record"]
-        glucose = _coerce_int(record.get("sgv"))
-        if glucose is None:
-            glucose = _coerce_int(record.get("glucose"))
-        if glucose is None or glucose <= 0:
-            latest_direct = None
-    direct_millis = latest_direct["date_millis"] if latest_direct else None
-    direct_age = int(time.time() - direct_millis / 1000.0) if direct_millis is not None else None
-    if process_count == 0:
-        health = "stopped"
-    elif direct_age is None:
-        health = "no_direct_reading"
-    elif direct_age < -300:
-        health = "reading_clock_skew"
-    elif direct_age > 900:
-        health = "stale_direct_reading"
-    else:
-        health = "fresh_direct_reading"
     result = {
         "desired_state": payload.get("desired_state"),
         "actual_state": "running" if process_count > 0 else "stopped",
@@ -299,9 +229,6 @@ def _state(config, payload):
         "election_id": payload.get("election_id"),
         "cron_enabled": _cron_enabled(config),
         "process_count": process_count,
-        "collector_health": health,
-        "last_direct_bg_millis": direct_millis,
-        "direct_bg_age_seconds": direct_age,
     }
     if config_error:
         result["config_error"] = config_error
@@ -332,8 +259,8 @@ def apply_collector_control(config, payload):
     if desired_state == "status":
         details = read_collector_status(config, payload)
     else:
+        changed = _configure(config, payload)
         if desired_state == "running":
-            changed = _configure(config, payload)
             _set_cron_enabled(config, False)
             process_count = _process_count()
             if changed or process_count > 1:
