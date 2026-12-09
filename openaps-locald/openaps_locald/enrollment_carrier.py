@@ -48,8 +48,28 @@ class EnrollmentPublicationWorker(object):
                     if self._time() < deadline:
                         result[1] = operation()
                         result[0] = True
-                except Exception:
-                    pass # Never expose credential-bearing exception details.
+                except Exception as error:
+                    # Diagnostic codes only: never log exception text, keys, URLs, or proof bodies.
+                    known_reasons = {
+                        "proof client busy": "proof_client_busy",
+                        "proof operation busy": "proof_operation_busy",
+                        "proof operation rate limit": "proof_rate_limit",
+                        "proof operation expired or invalidated": "proof_expired_or_invalidated",
+                        "proof participant context mismatch": "proof_context_mismatch",
+                        "publication already attempted or nonce reused": "publication_reused",
+                        "publication intent capacity": "publication_capacity",
+                        "invalid proof server date": "invalid_server_date",
+                    }
+                    reason = known_reasons.get(str(error), "unclassified")
+                    category = getattr(error, "category", None)
+                    if category in ("proof_status", "proof_publication", "proof_transport_cancelled",
+                                    "proof_transport_busy", "network", "timeout", "response_limit",
+                                    "malformed_response", "unauthorized"):
+                        reason = category
+                    status = getattr(error, "status", None)
+                    status = status if type(status) is int and 100 <= status <= 599 else "none"
+                    print("openaps enrollment operation failed reason=%s http=%s" %
+                          (reason, status), flush=True)
                 finally:
                     done.set()
             self.worker = threading.Thread(target=work, name="enrollment-own-publication")

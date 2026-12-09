@@ -14,7 +14,7 @@ from urllib.parse import unquote
 from .clinical_history import clinical_history_page, recent_bg_payload
 from .config import accepted_patient_ids
 from .models import ValidationError, ack, validate_event
-from .wifi import WiFiService, WiFiError
+from .clinical_timing import timed_clinical_call
 
 
 MAINTENANCE_SCHEMA = "openaps.local.maintenance.v1"
@@ -68,13 +68,16 @@ class ClinicalEventDispatcher(object):
                         % (log_prefix, index, event_id, patient_id, config["patient_id"])
                     )
                 else:
-                    inserted = db.insert_event(validated)
-                    materialization_result = materialize_event_result(event, config) if inserted else {"materialization": "duplicate"}
+                    inserted = timed_clinical_call(_api_log, "event_insert", lambda: db.insert_event(validated))
+                    materialization_result = timed_clinical_call(
+                        _api_log, "event_materialize", lambda: materialize_event_result(event, config)
+                    ) if inserted else {"materialization": "duplicate"}
                     if not inserted:
                         materialization_result.update(collector_ack_details(event, config))
                     materialized = materialization_result["materialization"]
                     if inserted:
-                        db.update_materialization_status(event_id, materialized)
+                        timed_clinical_call(_api_log, "event_materialization_update",
+                                            lambda: db.update_materialization_status(event_id, materialized))
                     _api_log(
                         "%s item=%d event_id=%s outcome=%s materialization=%s"
                         % (log_prefix, index, event_id, "stored" if inserted else "duplicate", materialized)
@@ -113,7 +116,7 @@ class ClinicalEventDispatcher(object):
                     % (log_prefix, index, _event_summary(event), exc)
                 )
                 event_ack = ack(event_id or "unknown", patient_id or config["patient_id"], config["rig_id"], "error_materialization_failed", {"error": str(exc)})
-            db.record_ack(event_ack)
+            timed_clinical_call(_api_log, "event_ack_persist", lambda: db.record_ack(event_ack))
             acks.append(event_ack)
         return acks
 
@@ -121,15 +124,6 @@ class ClinicalEventDispatcher(object):
 class ClinicalReadDispatcher(object):
     def __init__(self, config, db, providers, lock):
         self.config, self.db, self.providers, self.lock = config, db, providers, lock
-        self.wifi = WiFiService(config)
-
-    def wifi_authenticated(self, method, path, body, authorize):
-        if not callable(authorize):
-            raise ValueError("live authorization callback required")
-        try:
-            return self.wifi.request(method, path, body, authorize)
-        except WiFiError as exc:
-            return exc.status, {"error": exc.code}
 
     def read_legacy(self, path, query):
         with self.lock:

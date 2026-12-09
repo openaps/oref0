@@ -29,8 +29,6 @@ except ImportError:
 
 from .ble_protocol import (
     BLE_ACK_CHAR_UUID,
-    BLE_BACKGROUND_WAKE_CHAR_UUID,
-    BLE_BACKGROUND_WAKE_CAPABILITY,
     BLE_BG_READINGS_CHAR_UUID,
     BLE_DEVICE_STATUS_CHAR_UUID,
     BLE_EVENT_CHAR_UUID,
@@ -58,6 +56,9 @@ from .ble_tls_relay import BLETLSRelay, BLETLSRelayError
 from . import recovery_http_prelude
 from .device_identity import credential_id_for_public_key
 from .ble_wake import BackgroundWakeTicker, wake_interval
+
+BLE_BACKGROUND_WAKE_CHAR_UUID = "d8b4b1e4-6f95-4d71-9f8d-4d4e4f1d000b"
+BLE_BACKGROUND_WAKE_CAPABILITY = "background_wake_v1"
 from .bg_readings import read_bg_readings_payload
 from .authorization_protocol import (
     AUTH_ACK_SCHEMA,
@@ -313,7 +314,9 @@ _READ_BUFFER_TTL_SECONDS = 5.0
 # cross that transport seam.  This is deliberately much shorter than a session
 # and is never used for signed event acknowledgements.
 _AUTHORIZATION_ACK_HANDOFF_TTL_SECONDS = 15.0
-_READ_ENVELOPE_PAYLOAD_BYTES = 36
+# A compact UUID keeps the same 128-bit message identity while allowing more
+# payload per ATT read. Worst-case envelopes stay below the previous size.
+_READ_ENVELOPE_PAYLOAD_BYTES = 42
 _BLE_PUMPHISTORY_LIMIT = 24
 _BLE_PUMPHISTORY_SAFE_BYTES = 520
 _BLE_HEALTH_INTERVAL_SECONDS = 60
@@ -356,7 +359,8 @@ def _write_health(config, payload):
 
 
 def _read_envelopes_for_payload(data, characteristic_uuid):
-    message_id = "%s-%s" % (characteristic_uuid[-4:], uuid.uuid4().hex)
+    nonce = base64.urlsafe_b64encode(uuid.uuid4().bytes).decode("ascii").rstrip("=")
+    message_id = "%s-%s" % (characteristic_uuid[-4:], nonce)
     total = int(math.ceil(float(len(data)) / float(_READ_ENVELOPE_PAYLOAD_BYTES)))
     envelopes = []
     for seq in range(total):
@@ -689,6 +693,7 @@ class _BLETLSRelaySession(object):
         # without exposing any TLS bytes or application data in the journal.
         self.socket_send_count = 0
         self.socket_receive_count = 0
+        self.dequeued_count = 0
         self.closed = threading.Event()
         self.failed = threading.Event()
         self.stopped = threading.Event()
@@ -701,8 +706,9 @@ class _BLETLSRelaySession(object):
     def enqueue(self, value):
         if self.closed.is_set():
             raise BLETLSRelayError("relay unavailable")
-        # Empty ATT polls must drain queued responses even after socket EOF.
-        # They are not socket writes and must not consume outbound capacity.
+        # Empty frames are ATT polls, not socket writes. A poll must still
+        # reach dequeue after socket EOF so the final queued TLS response can
+        # drain. Explicit disconnects and new data remain terminal above/below.
         if not value:
             return
         if self.failed.is_set():
@@ -719,7 +725,9 @@ class _BLETLSRelaySession(object):
         # Deliver frames already received before surfacing that socket close;
         # the phone's TLS and recovery parser still validate the full response.
         try:
-            return self.inbound.get_nowait()
+            result = self.inbound.get_nowait()
+            self.dequeued_count += 1
+            return result
         except Empty:
             pass
         if self.failed.is_set():
@@ -733,7 +741,9 @@ class _BLETLSRelaySession(object):
             if self.closed.is_set():
                 raise BLETLSRelayError("relay unavailable")
             try:
-                return self.inbound.get_nowait()
+                result = self.inbound.get_nowait()
+                self.dequeued_count += 1
+                return result
             except Empty:
                 pass
             if self.failed.is_set():
@@ -742,7 +752,9 @@ class _BLETLSRelaySession(object):
             if remaining <= 0:
                 raise _BLETLSRelayPending("relay response unavailable")
             try:
-                return self.inbound.get(timeout=min(remaining, 0.1))
+                result = self.inbound.get(timeout=min(remaining, 0.1))
+                self.dequeued_count += 1
+                return result
             except Empty:
                 continue
 
@@ -800,7 +812,8 @@ class _BLETLSRelaySession(object):
                     "relay is unavailable": "socket_unavailable",
                 }
                 category = categories.get(str(exc), type(exc).__name__)
-                _ble_log("authorization TLS relay failed category=%s" % category)
+                _ble_log("authorization TLS relay failed category=%s received=%d delivered=%d queued=%d" % (
+                    category, self.socket_receive_count, self.dequeued_count, self.inbound.qsize()))
                 self.failed.set()
         finally:
             self.relay.close()
@@ -1270,9 +1283,9 @@ class RigBridge(object):
             payload["capabilities"].append("authorization_tls_relay_scoped_io_v1")
             payload["capabilities"].append("authorization_tls_relay_packed_io_v1")
             payload["capabilities"].append("authorization_tls_relay_packed_reads_v1")
+            payload["capabilities"].append("maintenance_deflate_raw_v1")
         if self.config.get("ble_background_wake_enabled") is True:
             payload["capabilities"].append(BLE_BACKGROUND_WAKE_CAPABILITY)
-            payload["capabilities"].append("maintenance_deflate_raw_v1")
         # This is a legacy BLE read path. Never take the cross-process trust
         # store flock here; background reconciliation owns cache refreshes.
         carrier_ready = bool(
