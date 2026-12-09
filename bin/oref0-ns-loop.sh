@@ -30,8 +30,12 @@ main() {
     ns_temptargets || die "ns_temptargets failed"
     ns_meal_carbs || echo "ns_meal_carbs failed"
     battery_status
-    if [ -x /root/bin/rig-power-network-status.sh ]; then
-        network_status
+    local network_status_option=
+    # Prefer the pilot's power evidence provider when configured.
+    if [ ! -x /root/.config/openaps-power-test/network-evidence.sh ] \
+        && [ -x /root/bin/rig-power-network-status.sh ] \
+        && network_status && [ -s monitor/network-status.json ]; then
+        network_status_option=' --network monitor/network-status.json'
     fi
     # openaps-locald: refresh pump status before device status
     if command -v openaps-locald-refresh-pump-status >/dev/null 2>&1; then
@@ -240,9 +244,9 @@ function upload_ns_status {
 # first parameter - ns_status file name
 function format_ns_status {
     if [ -s monitor/edison-battery.json ]; then
-        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json --network monitor/network-status.json' > upload/$1
+        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --uploader monitor/edison-battery.json'"${network_status_option:-}" > upload/$1
     else
-        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json --network monitor/network-status.json' > upload/$1
+        run_remote_command 'ns-status monitor/clock-zoned.json monitor/iob.json enact/suggested.json enact/enacted.json monitor/battery.json monitor/reservoir.json monitor/status.json --preferences preferences.json'"${network_status_option:-}" > upload/$1
     fi
     # Power network telemetry is independent of therapy content.
     local network_evidence status_tmp
