@@ -463,7 +463,7 @@ describe('determine-basal', function ( ) {
     });
 
     // oref0-determine-basal.js passes iob_data as the whole iobArray; lastTemp is on element 0
-    describe('stale or erroneous CGM with iobArray input', function () {
+    describe('stale CGM with iobArray input', function () {
         var now = new Date('2026-10-07T12:00:00.000Z');
         var min = 60000;
         var iobArray = function (lastTemp) {
@@ -484,7 +484,7 @@ describe('determine-basal', function ( ) {
             output.reason.should.match(/Replacing high temp/);
         });
 
-        it('should replace a high temp started 35m ago on CGM error (bg 38, noise 3)', function () {
+        it('should replace a high temp started 35m ago on a 15m old CGM error reading (bg 38, noise 3)', function () {
             var gs = {"delta":0,"glucose":38,"long_avgdelta":0,"short_avgdelta":0,"noise":3,"date":now.getTime() - 15 * min};
             var ct = {"duration":25,"rate":3,"temp":"absolute"};
             var output = run(gs, ct, iobArray({"rate":3,"duration":60,"date":now.getTime() - 35 * min}));
@@ -510,10 +510,19 @@ describe('determine-basal', function ( ) {
             output.reason.should.match(/lastTempAge of 5 < 10m; doing nothing/);
         });
 
-        it('should replace a high temp when the clock steps back before lastTemp.date', function () {
-            var gs = {"delta":0,"glucose":115,"long_avgdelta":0,"short_avgdelta":0,"date":now.getTime() + 10 * min};
+        it('should still leave a just-set high temp alone when the pump clock is 50s ahead and CGM is stale', function () {
+            var gs = {"delta":0,"glucose":115,"long_avgdelta":0,"short_avgdelta":0,"date":now.getTime() - 20 * min};
+            var ct = {"duration":30,"rate":3,"temp":"absolute"};
+            // set 10s ago by the pump clock, which reads 12:00:50 while the rig reads 12:00:00
+            var output = run(gs, ct, iobArray({"rate":3,"duration":30,"date":now.getTime() + 40000}));
+            (typeof output.rate).should.equal('undefined');
+            output.reason.should.match(/< 10m; doing nothing/);
+        });
+
+        it('should replace a high temp when the clock steps back more than 5m before lastTemp.date', function () {
+            var gs = {"delta":0,"glucose":115,"long_avgdelta":0,"short_avgdelta":0,"date":now.getTime() + 20 * min};
             var ct = {"duration":25,"rate":3,"temp":"absolute"};
-            var iob = {"iob":0,"activity":0,"bolussnooze":0,"lastTemp":{"rate":3,"duration":30,"date":now.getTime() + 5 * min}};
+            var iob = {"iob":0,"activity":0,"bolussnooze":0,"lastTemp":{"rate":3,"duration":30,"date":now.getTime() + 15 * min}};
             var output = run(gs, ct, iob);
             output.rate.should.equal(0.9);
             output.duration.should.equal(30);
